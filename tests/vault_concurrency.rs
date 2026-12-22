@@ -4,9 +4,6 @@
 
 mod support;
 
-use std::io::Read;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
 use std::sync::Barrier;
 use std::thread;
 use support::*;
@@ -80,7 +77,9 @@ fn concurrent_first_registers_settle_on_one_passphrase() {
                 assert!(sb.read(passes[1 - winner], "web", &env).is_err());
             } else {
                 assert_ne!(i % 2, winner, "the vault's own passphrase was rejected");
-                assert!(!sb.is_listed(&env), "failed register left {env}");
+                let listed = sb.list_with(passes[winner]);
+                assert!(listed.status.success(), "{listed:?}");
+                assert!(!text(&listed).contains(&env), "failed register left {env}");
             }
         }
     }
@@ -121,48 +120,27 @@ fn readers_and_writers_do_not_disturb_each_other() {
     }
 }
 
-/// `envbro show | less`: a process that stays open for minutes must not lock the others out.
+/// `show` at a terminal that is scrolled back or stopped with Ctrl-S: a process that stays open for
+/// minutes must not lock the others out.
+#[cfg(target_os = "linux")]
 #[test]
 fn paused_reader_does_not_block_others() {
     let sb = Sandbox::new();
-    // Far more than a pipe holds, so `show` stops halfway until somebody reads on.
+    // Far more than a terminal holds, so `show` stops halfway until somebody reads on.
     let big = noise(1, 2_000_000);
     sb.register("web", "big", &big);
     sb.register("web", "small", "A=1");
 
-    let mut child = Command::new(BIN)
-        .args(["show", "web", "big"])
-        .envs(sb.envs(PASS))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut stdout = child.stdout.take().unwrap();
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut first = [0u8; 1];
-        let read = stdout.read_exact(&mut first);
-        let _ = tx.send((read, first[0], stdout));
-    });
-    let Ok((read, first, mut stdout)) = rx.recv_timeout(TIMEOUT) else {
-        child.kill().unwrap();
-        panic!("show printed nothing");
-    };
+    let mut show = terminal::Terminal::start(&sb, Some(PASS), &sb.vault(), &["show", "web", "big"]);
+    show.wait_for("NOISE=");
 
-    // Collected first, so that the paused process is always cleaned up.
     let register = sb.register_out(PASS, "web", "meanwhile", "B=2");
     let small = sb.read(PASS, "web", "small");
     let list = sb.list();
     let replace = sb.register_out(PASS, "web", "big", "C=3");
-    let still_paused = child.try_wait().unwrap().is_none();
+    let still_paused = show.child.try_wait().unwrap().is_none();
+    let (status, shown) = show.exit();
 
-    let mut rest = vec![first];
-    let drained = stdout.read_to_end(&mut rest);
-    let status = child.wait().unwrap();
-
-    read.unwrap();
-    drained.unwrap();
     assert!(still_paused, "show wasn't paused, the test proves nothing");
     assert!(register.status.success(), "{register:?}");
     assert_eq!(small.ok().as_deref(), Some("A=1"));
@@ -170,9 +148,66 @@ fn paused_reader_does_not_block_others() {
     assert!(replace.status.success(), "{replace:?}");
     assert!(status.success());
     assert!(
-        String::from_utf8(rest).unwrap().contains(&big),
+        shown.contains(&big),
         "the paused show lost part of the entry"
     );
     sb.assert_content("web", "big", "C=3");
     sb.assert_content("web", "meanwhile", "B=2");
+}
+
+/// Ticket #23: `run` lasts as long as its command, which may be a server.
+#[cfg(unix)]
+#[test]
+fn a_running_command_does_not_block_others() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+
+    let sb = Sandbox::new();
+    sb.register("web", "dev", "A=old-server-value");
+    let mut child = Command::new(BIN)
+        .args(["run", "web/dev", "--", "sh", "-c"])
+        // Ends when stdin does.
+        .arg("echo started; cat >/dev/null; [ \"$A\" = old-server-value ]")
+        .envs(sb.envs(PASS))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut line = String::new();
+        let _ = BufReader::new(stdout).read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    let line = rx.recv_timeout(TIMEOUT);
+
+    // Collected first, so that the command is always ended.
+    let replace = sb.register_out(PASS, "web", "dev", "A=2");
+    let added = sb.register_out(PASS, "web", "new", "B=2");
+    let list = sb.list();
+    let still_runs = child.try_wait().unwrap().is_none();
+    drop(stdin);
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait().unwrap() {
+            Some(status) => break status,
+            None if started.elapsed() > TIMEOUT => {
+                child.kill().unwrap();
+                panic!("run hung");
+            }
+            None => thread::sleep(std::time::Duration::from_millis(5)),
+        }
+    };
+
+    assert_eq!(line.as_deref(), Ok("started\n"));
+    assert!(still_runs, "the command had ended, the test proves nothing");
+    for out in [&replace, &added, &list] {
+        assert!(out.status.success(), "{out:?}");
+    }
+    assert!(status.success(), "{status:?}");
+    sb.assert_content("web", "dev", "A=2");
 }

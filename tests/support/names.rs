@@ -31,6 +31,8 @@ pub fn on_entry(sb: &Sandbox, command: &str, project: &OsStr, env: &OsStr) -> Ar
     let mut all: Args = vec![command.into()];
     if command == "register" {
         all.extend(["--path".into(), app_env(sb).into()]);
+        // Without it, a name that gets through would still be refused.
+        all.extend(["--describe".into(), "A=what A is for".into()]);
     }
     all.extend(["--".into(), project.into(), env.into()]);
     all

@@ -156,6 +156,19 @@ fn bad_names_are_rejected_everywhere_and_never_changed() {
             assert!(!text(&out).contains("A=1"), "{args:?} opened web/dev");
             assert!(tree(&sb) == before, "{args:?} changed files");
         }
+        // Without a terminal, `show` fails for any name.
+        #[cfg(target_os = "linux")]
+        if let Some(name) = name.to_str() {
+            for (project, env) in [(name, "dev"), ("web", name)] {
+                let args = ["show", "--", project, env];
+                let mut show =
+                    support::terminal::Terminal::start(&sb, Some(PASS), &sb.vault(), &args);
+                let (status, printed) = show.exit();
+                assert!(!status.success(), "{args:?} was not rejected: {printed}");
+                assert!(!printed.contains("A=1"), "{args:?} opened web/dev");
+                assert!(tree(&sb) == before, "{args:?} changed files");
+            }
+        }
     }
     for command in ENTRY_COMMANDS {
         let args = on_entry(&sb, command, "web ".as_ref(), "dev ".as_ref());
@@ -214,7 +227,7 @@ fn a_bad_name_is_rejected_before_the_vault_or_passphrase_matter() {
         match state {
             "in use" => sb.register("web", "dev", "A=1"),
             "damaged" => fs::write(index, "garbage").unwrap(),
-            "of a newer envbro" => fs::write(index, r#"{"version":2,"new":[]}"#).unwrap(),
+            "of a newer envbro" => fs::write(index, r#"{"version":999,"new":[]}"#).unwrap(),
             "of an old envbro" => {
                 fs::create_dir(vault.join("iroh-data")).unwrap();
                 fs::write(vault.join("iroh-data/blobs.db"), "old").unwrap();
@@ -256,8 +269,26 @@ fn a_name_that_looks_like_an_option_does_nothing() {
     let before = tree(&sb);
     for bad in ["-web", "--web", "-", "-1", "-_"] {
         for all in [
-            &["register", bad, "dev", "-f", "--path", &path][..],
-            &["register", "web", bad, "-f", "--path", &path],
+            &[
+                "register",
+                bad,
+                "dev",
+                "-f",
+                "--path",
+                &path,
+                "--describe",
+                "A=x",
+            ][..],
+            &[
+                "register",
+                "web",
+                bad,
+                "-f",
+                "--path",
+                &path,
+                "--describe",
+                "A=x",
+            ],
             &["set", bad, "dev", "-f"],
             &["set", "web", bad, "-f"],
             &["rm", bad, "dev", "-f"],
@@ -293,11 +324,13 @@ fn valid_names_at_the_limits_work_everywhere() {
             let content = format!("NAME={project}/{env}");
             sb.register(project, env, &content);
             sb.assert_content(project, env, &content);
-            let shown = sb.run(PASS, &["show", project, env]);
-            assert!(shown.status.success(), "{shown:?}");
-            assert!(text(&shown).contains(&content), "{shown:?}");
+            #[cfg(target_os = "linux")]
+            {
+                let (shown, printed) = support::terminal::show(&sb, PASS, project, env);
+                assert!(shown && printed.contains(&content), "{printed:?}");
+            }
             for args in list_forms(project.as_ref()) {
-                let out = run(&sb, None, &args);
+                let out = run(&sb, Some(PASS), &args);
                 assert!(out.status.success(), "{args:?}: {out:?}");
                 let listed = text(&out);
                 assert!(

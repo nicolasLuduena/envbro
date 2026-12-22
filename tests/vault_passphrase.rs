@@ -94,9 +94,24 @@ fn wrong_passphrase_reads_nothing() {
     sb.register("web", "dev", "TOKEN=visible");
     let before = data_snapshot(&sb.vault());
 
-    let out = sb.run(WRONG, &["show", "web", "dev"]);
-    assert_rejected(&out);
-    assert!(!text(&out).contains("visible"));
+    for args in [
+        &["find", "TOKEN"][..],
+        &["find", "--json", "TOKEN"],
+        &["run", "web/dev", "--", "printenv"],
+        &["list"],
+    ] {
+        let out = sb.run(WRONG, args);
+        assert_rejected(&out);
+        assert!(!text(&out).contains("visible"), "{args:?}: {out:?}");
+    }
+    // `show` only works at a terminal.
+    #[cfg(target_os = "linux")]
+    {
+        let (shown, printed) = terminal::show(&sb, WRONG, "web", "dev");
+        assert!(!shown, "wrong passphrase accepted: {printed:?}");
+        assert!(printed.to_lowercase().contains("passphrase"), "{printed:?}");
+        assert!(!printed.contains("visible"));
+    }
 
     // `set` neither creates the file nor touches one that is there.
     let cwd = tempfile::tempdir().unwrap();
@@ -116,22 +131,37 @@ fn wrong_passphrase_is_rejected_before_looking_up_the_entry() {
     let sb = Sandbox::new();
     sb.register("web", "dev", "A=1");
     for args in [
-        &["show", "web", "missing"][..],
-        &["set", "web", "missing", "-f"],
+        &["set", "web", "missing", "-f"][..],
         &["rm", "web", "missing", "-f"],
+        &["run", "web/missing", "--", "true"],
     ] {
         let out = sb.run(WRONG, args);
         assert_rejected(&out);
         assert!(!text(&out).contains("Environment not found"), "{out:?}");
     }
+    #[cfg(target_os = "linux")]
+    {
+        let (shown, printed) = terminal::show(&sb, WRONG, "web", "missing");
+        assert!(!shown, "wrong passphrase accepted: {printed:?}");
+        assert!(printed.to_lowercase().contains("passphrase"), "{printed:?}");
+        assert!(!printed.contains("Environment not found"), "{printed:?}");
+    }
 }
 
+/// The names are encrypted too.
 #[test]
-fn list_needs_no_passphrase() {
+fn list_needs_the_passphrase() {
     let sb = Sandbox::new();
-    sb.register("web", "dev", "A=1");
-    assert!(sb.is_listed("web"));
-    assert!(sb.is_listed("dev"));
+    sb.register("shopfront", "testing", "A=1");
+    assert!(sb.is_listed("shopfront"));
+    assert!(sb.is_listed("testing"));
+    assert_rejected(&sb.list_with(WRONG));
+    for out in [sb.list_locked(), sb.list_with(WRONG), sb.list_with("")] {
+        assert!(!out.status.success(), "listed without unlocking: {out:?}");
+        for name in ["shopfront", "testing"] {
+            assert!(!text(&out).contains(name), "{name} is listed: {out:?}");
+        }
+    }
 }
 
 #[test]

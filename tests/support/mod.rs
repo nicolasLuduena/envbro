@@ -1,4 +1,4 @@
-//! Shared helpers for the black-box tests of ticket #25.
+//! Shared helpers for the black-box tests of tickets #25 and #23.
 //!
 //! Everything drives the real binary inside a throwaway sandbox: the vault, `HOME` and `TMPDIR` all
 //! live in it, so the real `~/.envbro` is never touched. Nothing here knows how the vault stores
@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+
+#[cfg(target_os = "linux")]
+pub mod terminal;
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_envbro");
 pub const PASS: &str = "correct horse battery";
@@ -70,8 +73,56 @@ impl Sandbox {
         out
     }
 
-    /// `envbro list` without any passphrase in the environment.
+    /// Like `run`, with `input` on stdin.
+    pub fn feed(&self, pass: &str, args: &[&str], input: impl Into<Vec<u8>>) -> Output {
+        let mut cmd = assert_cmd::Command::new(BIN);
+        cmd.args(args).write_stdin(input);
+        self.finish(cmd, pass, &self.dir.path().join("src"))
+    }
+
+    /// `envbro add`: one key with its value and a description made up from its name.
+    #[track_caller]
+    pub fn add(&self, secret: &str, key: &str, value: &str, options: &[&str]) {
+        let description = format!("what {key} is for");
+        let mut args = vec!["add", secret, key];
+        if !options.contains(&"--description") {
+            args.extend(["--description", &description]);
+        }
+        args.extend(options);
+        let out = self.feed(PASS, &args, value);
+        assert!(out.status.success(), "add {secret} {key}: {out:?}");
+    }
+
+    /// What `envbro find --json` prints, whatever its exit status says about finding nothing.
+    #[track_caller]
+    pub fn find(&self, words: &[&str]) -> Vec<serde_json::Value> {
+        let out = self.run(PASS, &[&["find", "--json"], words].concat());
+        match serde_json::from_slice(&out.stdout) {
+            Ok(found) => found,
+            Err(e) => panic!("find --json {words:?} printed no JSON array: {e}, {out:?}"),
+        }
+    }
+
+    /// The one match of `find` for this key, which has to exist.
+    #[track_caller]
+    pub fn found(&self, secret: &str, key: &str) -> serde_json::Value {
+        let mut found = self.find(&[key]);
+        found.retain(|f| f["secret"] == secret && f["key"] == key);
+        assert_eq!(found.len(), 1, "matches for {secret} {key}: {found:?}");
+        found.remove(0)
+    }
+
+    /// `envbro list`, which needs the vault unlocked.
     pub fn list(&self) -> Output {
+        self.list_with(PASS)
+    }
+
+    pub fn list_with(&self, pass: &str) -> Output {
+        self.run(pass, &["list"])
+    }
+
+    /// `envbro list` without any passphrase in the environment.
+    pub fn list_locked(&self) -> Output {
         let mut cmd = assert_cmd::Command::new(BIN);
         cmd.arg("list");
         let started = Instant::now();
@@ -99,7 +150,10 @@ impl Sandbox {
 
     pub fn register_out(&self, pass: &str, project: &str, env: &str, content: &str) -> Output {
         let path = self.source(content);
-        self.run(pass, &["register", project, env, "--path", &path, "-f"])
+        let describe = describe_args(content);
+        let mut args = vec!["register", project, env, "--path", &path, "-f"];
+        args.extend(describe.iter().map(String::as_str));
+        self.run(pass, &args)
     }
 
     #[track_caller]
@@ -148,8 +202,11 @@ impl Sandbox {
                 Err(out) => panic!("{project}/{env} is listed but can't be read: {out:?}"),
             }
         } else {
-            let out = self.run(PASS, &["show", project, env]);
-            assert!(!out.status.success(), "{project}/{env} shown, not listed");
+            // Not `show`, which only works at a terminal.
+            let out = match self.read(PASS, project, env) {
+                Ok(_) => panic!("{project}/{env} can be read, but isn't listed"),
+                Err(out) => out,
+            };
             assert!(
                 text(&out).contains("Environment not found"),
                 "{project}/{env} is not listed, yet not reported as missing: {out:?}"
@@ -182,6 +239,76 @@ impl Sandbox {
             }
         }
     }
+}
+
+/// The `--describe` options that `register` needs for a file with this content. It has to accept
+/// them for keys the entry already has: a script can't know which those are.
+pub fn describe_args(content: &str) -> Vec<String> {
+    content
+        .lines()
+        .map(|line| line.trim_start().trim_start_matches("export "))
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_once('='))
+        .flat_map(|(key, _)| {
+            let key = key.trim();
+            ["--describe".into(), format!("{key}=what {key} is for")]
+        })
+        .collect()
+}
+
+/// A text field of a match of `find --json`. A field without a value may be null, "" or missing.
+pub fn field<'a>(found: &'a serde_json::Value, name: &str) -> Option<&'a str> {
+    match &found[name] {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => Some(s.as_str()).filter(|s| !s.is_empty()),
+        other => panic!("{name} is not a string: {other}"),
+    }
+}
+
+/// Fails if any of the values is in what envbro printed.
+#[track_caller]
+pub fn assert_no_values(out: &Output, values: &[&str]) {
+    let printed = text(out);
+    for value in values {
+        assert!(!printed.contains(value), "printed {value:?}: {out:?}");
+    }
+}
+
+/// Fails if a word is readable in the contents or the names of the files below `dir`.
+#[track_caller]
+pub fn assert_unreadable(dir: &Path, words: &[&str]) {
+    for (path, bytes) in snapshot(dir) {
+        let name = path.to_string_lossy().to_lowercase().into_bytes();
+        let bytes = bytes.to_ascii_lowercase();
+        for word in words {
+            let word = word.to_lowercase();
+            for place in [&name, &bytes] {
+                assert!(
+                    !place.windows(word.len()).any(|w| w == word.as_bytes()),
+                    "{word:?} is readable in {}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+/// The date this many days from today, as `YYYY-MM-DD` in UTC. The local date can be a day off, so
+/// tests must not depend on a single day.
+pub fn date_in(days: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    // Days to a civil date, counting years from March and eras of 400 years.
+    let z = (now.as_secs() / 86_400) as i64 + days + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 /// stdout and stderr together.
