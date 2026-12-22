@@ -88,6 +88,125 @@ fn the_command_ends_when_nobody_reads_its_output() {
     assert!(!status.success(), "{status:?}");
 }
 
+/// A pipe that nobody reads any more.
+fn closed() -> std::io::PipeWriter {
+    std::io::pipe().unwrap().1
+}
+
+/// `envbro run web/dev -- cmd 2>&1 >/dev/null | true`
+#[test]
+fn a_message_that_nobody_reads_does_not_stop_the_command() {
+    let sb = sandbox();
+    sb.add("web/dev", "OLD_KEY", "x", &["--expires", "2020-01-01"]);
+    let envbro = |args: &[&str]| {
+        let mut command = Command::new(BIN);
+        command.args(args).envs(sb.envs(PASS)).stderr(closed());
+        command.output().unwrap()
+    };
+    let out = envbro(&["run", "web/dev", "--", "sh", "-c", "echo ran; exit 3"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(out.stdout, b"ran\n");
+    assert!(envbro(&["find", "OLD_KEY"]).status.success());
+    assert!(envbro(&["find", "nothing-like-it"]).status.success());
+
+    // Upgrading it logs a message.
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/vault-v1");
+    support::copy_dir(fixture.as_ref(), &sb.vault());
+    let out = envbro(&["run", "web/dev", "--", "echo", "ran"]);
+    assert_eq!(out.stdout, b"ran\n");
+}
+
+/// The process keeps the pipe open, as a server started with `&` does.
+#[test]
+fn a_signal_ends_the_wait_for_a_process_in_the_background() {
+    let sb = sandbox();
+    for (name, code) in [("-TERM", 143), ("-INT", 130), ("-HUP", 129), ("-QUIT", 131)] {
+        let started = Instant::now();
+        let mut child = start(&sb, "sleep 20 & echo $!");
+        let mut line = String::new();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        output.read_line(&mut line).unwrap();
+        assert!(still_runs(&mut child), "it doesn't wait at all");
+        signal(name, child.id());
+        let status = wait(&mut child);
+        let took = started.elapsed();
+        signal("-KILL", line.trim().parse().unwrap());
+        assert_eq!(status.code(), Some(code), "{name}");
+        assert!(took < Duration::from_secs(15), "{name} took {took:?}");
+    }
+}
+
+/// Long enough for envbro to finish if nothing keeps it.
+fn still_runs(child: &mut Child) -> bool {
+    thread::sleep(Duration::from_millis(700));
+    child.try_wait().unwrap().is_none()
+}
+
+/// `nohup envbro run web/dev -- server &`
+#[test]
+fn a_signal_that_was_ignored_stays_ignored() {
+    let sb = sandbox();
+    let script = "trap '' HUP INT QUIT; exec \"$0\" run web/dev -- sh -c \"$1\"";
+    let mut child = Command::new("sh")
+        .args(["-c", script, BIN, "echo ready; sleep 1; echo end"])
+        .envs(sb.envs(PASS))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut text = String::new();
+    output.read_line(&mut text).unwrap();
+    for name in ["-HUP", "-INT", "-QUIT"] {
+        signal(name, child.id());
+    }
+    output.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "ready\nend\n");
+    assert!(wait(&mut child).success());
+}
+
+/// `envbro run web/dev -- yes | less`
+#[test]
+fn a_signal_works_while_the_reader_pauses() {
+    let sb = sandbox();
+    let mut child = start(&sb, "exec yes");
+    let mut some = [0; 2];
+    let output = child.stdout.as_mut().unwrap();
+    output.read_exact(&mut some).unwrap();
+    assert!(still_runs(&mut child));
+    signal("-TERM", child.id());
+    assert_eq!(wait(&mut child).code(), Some(143));
+}
+
+/// Such as the pipe of a parent that runs an event loop.
+#[test]
+fn a_stdout_that_does_not_block_gets_everything() {
+    let sb = sandbox();
+    let (mut ours, theirs) = std::io::pipe().unwrap();
+    rustix::io::ioctl_fionbio(&theirs, true).unwrap();
+    let mut child = Command::new(BIN)
+        .args(["run", "web/dev", "--", "sh", "-c"])
+        .arg("head -c 1000000 /dev/zero | tr '\\0' x; exit 3")
+        .envs(sb.envs(PASS))
+        .stdout(theirs)
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_millis(300));
+    let mut output = vec![];
+    ours.read_to_end(&mut output).unwrap();
+    assert_eq!(output.len(), 1_000_000);
+    assert_eq!(wait(&mut child).code(), Some(3));
+}
+
+#[test]
+fn a_command_that_can_not_start_gives_the_code_a_shell_would() {
+    let sb = sandbox();
+    for (command, code) in [("no-such-command-here", 127), ("/dev/null", 126)] {
+        let out = sb.run(PASS, &["run", "web/dev", "--", command]);
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert!(support::text(&out).contains(command), "{out:?}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod at_a_terminal {
     use super::*;
@@ -179,5 +298,122 @@ mod at_a_terminal {
         terminal.enter("unter2-canary");
         terminal.wait_for("got <***>");
         assert!(!terminal.exit().1.contains("hunter2-canary"));
+    }
+
+    /// GNU coreutils quote what they print to a terminal.
+    #[test]
+    fn values_that_printenv_quotes_are_masked() {
+        let sb = Sandbox::new();
+        let values = [
+            ("QUOTES", "it's-\"hunter2"),
+            ("DOLLAR", "it's$hunter2"),
+            ("TAB", "hunter2\thunter2"),
+            ("ACCENT", "hunter2-ñandú"),
+        ];
+        for (key, value) in values {
+            sb.add("web/dev", key, value, &[]);
+        }
+        for locale in ["C", "C.UTF-8"] {
+            let script = format!(
+                "export LC_ALL={locale}; printenv; printenv {}",
+                "QUOTES DOLLAR"
+            );
+            let (status, printed) = sh(&sb, &script).exit();
+            assert!(status.success(), "{printed:?}");
+            assert!(printed.contains("QUOTES="), "{printed:?}");
+            assert!(!printed.contains("hunter2"), "{locale}: {printed:?}");
+        }
+    }
+
+    /// The path of the terminal that this process has as its stdin.
+    fn terminal_of(terminal: &Terminal) -> std::path::PathBuf {
+        fs::read_link(format!("/proc/{}/fd/0", terminal.child.id())).unwrap()
+    }
+
+    #[test]
+    fn the_command_learns_about_a_new_size() {
+        let sb = sandbox();
+        let script = "trap 'stty size; exit' WINCH; echo ready; while :; do sleep 0.05; done";
+        let mut terminal = sh(&sb, script);
+        terminal.wait_for("ready");
+        let stty = Command::new("stty")
+            .arg("-F")
+            .arg(terminal_of(&terminal))
+            .args(["rows", "44", "cols", "144"])
+            .status();
+        assert!(stty.unwrap().success());
+        terminal.wait_for("44 144");
+    }
+
+    /// The outer envbro is only there for its terminal, which the shell can use as its own.
+    fn inside(sb: &Sandbox, script: &str) -> Terminal {
+        let args = ["run", "web/dev", "--", "sh", "-c", script, BIN, PASS];
+        let mut terminal = Terminal::start(sb, Some(PASS), &sb.vault(), &args);
+        terminal.wait_for("ready");
+        terminal
+    }
+
+    /// It may not change the settings of the terminal: that would stop it.
+    #[test]
+    fn a_background_job_uses_pipes() {
+        let sb = sandbox();
+        let script = "echo ready; set -m; export ENVBRO_PASSPHRASE=\"$1\"; \
+                      \"$0\" run web/dev -- sh -c '[ -t 1 ] || echo piped' & wait $!; echo code $?";
+        let (_, printed) = inside(&sb, script).exit();
+        assert!(printed.contains("piped"), "{printed:?}");
+        assert!(printed.contains("code 0"), "{printed:?}");
+    }
+
+    const COUNT: &str = "trap \"n=x\\$n\" INT; : > ../started; echo ready; \
+                         i=0; while [ $i -lt 30 ]; do sleep 0.05; i=$((i+1)); done; echo got $n.";
+
+    /// The terminal sends it to both.
+    #[test]
+    fn ctrl_c_reaches_a_command_with_pipes_once() {
+        let sb = sandbox();
+        let script = format!(
+            "trap : INT; export ENVBRO_PASSPHRASE=\"$1\"; \
+             \"$0\" run web/dev -- sh -c '{COUNT}' | (trap '' INT; cat)"
+        );
+        let mut terminal = inside(&sb, &script);
+        terminal.press("\x03");
+        terminal.wait_for("got x.");
+    }
+
+    #[test]
+    fn a_sigint_from_another_process_reaches_a_command_with_pipes() {
+        let sb = sandbox();
+        let script = format!(
+            "set -m; export ENVBRO_PASSPHRASE=\"$1\"; \
+             \"$0\" run web/dev -- sh -c '{COUNT}' & \
+             while [ ! -e ../started ]; do sleep 0.05; done; kill -INT $!; wait $!"
+        );
+        let mut terminal = inside(&sb, &script);
+        terminal.wait_for("got x.");
+    }
+
+    /// So that a shell notices, and the person gets the terminal back.
+    #[test]
+    fn envbro_stops_and_goes_on_with_the_command() {
+        let sb = sandbox();
+        let mut terminal = sh(&sb, "echo ready; kill -STOP $$; echo resumed; exit 6");
+        let before = terminal.settings();
+        terminal.wait_for("ready");
+        let stat = format!("/proc/{}/stat", terminal.child.id());
+        let started = Instant::now();
+        while !fs::read_to_string(&stat).unwrap().contains(") T ") {
+            assert!(started.elapsed() < Duration::from_secs(20), "didn't stop");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let settings = Command::new("stty")
+            .arg("-F")
+            .arg(terminal_of(&terminal))
+            .arg("-g")
+            .output();
+        let settings = String::from_utf8(settings.unwrap().stdout).unwrap();
+        assert_eq!(settings, before);
+        signal("-CONT", terminal.child.id());
+        terminal.wait_for("resumed");
+        assert_eq!(terminal.exit().0.code(), Some(6));
     }
 }

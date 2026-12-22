@@ -1,7 +1,8 @@
 use anyhow::{bail, Context, Result};
-use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use envbro::commands;
-use envbro::info::{Expiry, InfoChange};
+use envbro::escape::tell;
+use envbro::info::InfoChange;
 use envbro::name::{Key, Name, SecretName};
 use envbro::vault::{UnlockedVault, Vault};
 use secrecy::SecretString;
@@ -51,7 +52,7 @@ enum Commands {
         /// Name of the environment variable
         key: Key,
         #[command(flatten)]
-        info: InfoOptions,
+        info: InfoChange,
         /// Skip confirmation prompts, and replace the value if there is one
         #[arg(short, long)]
         force: bool,
@@ -65,7 +66,7 @@ enum Commands {
         /// Name of the environment variable
         key: Key,
         #[command(flatten)]
-        info: InfoOptions,
+        info: InfoChange,
     },
     /// Sets the environment for a project
     Set {
@@ -119,41 +120,6 @@ enum Commands {
     },
 }
 
-#[derive(Args)]
-struct InfoOptions {
-    /// What the key is for, such as "publishing releases"
-    #[arg(long, value_name = "TEXT")]
-    description: Option<String>,
-    /// Whose key it is
-    #[arg(long, value_name = "TEXT")]
-    account: Option<String>,
-    /// What it can do, such as "read-only"
-    #[arg(long, value_name = "TEXT")]
-    access: Option<String>,
-    /// The environment, repo or host it works for
-    #[arg(long, value_name = "TEXT")]
-    applies_to: Option<String>,
-    /// Last day on which it works, or `never`
-    #[arg(long, value_name = "YYYY-MM-DD")]
-    expires: Option<Expiry>,
-    /// Another word to find it by. Can be given several times
-    #[arg(long = "tag", value_name = "TAG")]
-    tags: Option<Vec<String>>,
-}
-
-impl From<InfoOptions> for InfoChange {
-    fn from(options: InfoOptions) -> Self {
-        Self {
-            description: options.description,
-            account: options.account,
-            access: options.access,
-            applies_to: options.applies_to,
-            expires: options.expires,
-            tags: options.tags,
-        }
-    }
-}
-
 fn parse_description_of_key(text: &str) -> Result<(Key, String)> {
     let (key, text) = text
         .split_once('=')
@@ -168,6 +134,8 @@ fn main() -> Result<ExitCode> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .with_writer(std::io::stderr)
+        // It would panic if nobody reads stderr.
+        .log_internal_errors(false)
         .init();
 
     let cli = parse_args();
@@ -182,8 +150,7 @@ fn main() -> Result<ExitCode> {
         if !vault.exists()? && !starts_vault {
             bail!(notice);
         }
-        // Not a log message, which RUST_LOG could hide.
-        eprintln!("Warning: {notice}");
+        tell(&format!("Warning: {notice}"));
     }
 
     match cli.command {
@@ -215,7 +182,7 @@ fn main() -> Result<ExitCode> {
                 project: &secret.project,
                 env: &secret.env,
                 key: &key,
-                info: info.into(),
+                info,
                 force,
             },
             unlock_if_exists(&vault)?,
@@ -226,7 +193,7 @@ fn main() -> Result<ExitCode> {
                 project: &secret.project,
                 env: &secret.env,
                 key: &key,
-                info: info.into(),
+                info,
             },
             &unlock(&vault)?,
         ),

@@ -1,9 +1,8 @@
-use crate::env_file;
-use crate::escape::{escape, escape_json, escape_lines};
+use crate::escape::{escape, escape_json, escape_lines, tell};
 use crate::info::{InfoChange, KeyInfo};
 use crate::name::Key;
 use crate::vault::{EnvFile, Expect, Keys, LostEntry, StoredEntry, UnlockedVault};
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use console::Style;
 use dialoguer::{theme::ColorfulTheme, Confirm, Input, Password};
 use jiff::civil::Date;
@@ -18,8 +17,8 @@ use std::path::Path;
 use tracing::{info, warn};
 use zeroize::Zeroizing;
 
-/// About as long as an environment variable can be on Linux.
-const MAX_VALUE_LEN: usize = 128 * 1024;
+/// What Linux allows for `KEY=value` and the NUL at its end.
+const MAX_VARIABLE_LEN: usize = 128 * 1024;
 
 pub struct RegisterArgs<'a> {
     pub project: &'a str,
@@ -99,7 +98,7 @@ pub fn register(
     create: impl FnOnce() -> Result<UnlockedVault>,
 ) -> Result<()> {
     let RegisterArgs { project, env, .. } = args;
-    let variables = env_file::parse(new.text()?)?;
+    let variables = new.variables()?;
     let keys: BTreeSet<&Key> = variables.iter().map(|v| &v.key).collect();
     if let Some(key) = args.descriptions.keys().find(|key| !keys.contains(key)) {
         bail!("--describe is given for {key}, which is not a key in the file");
@@ -142,13 +141,17 @@ pub fn register(
             }
         }
     }
-    let undescribed: Vec<_> = keys
+    let text = new.text()?;
+    let undescribed: Vec<_> = variables
         .iter()
-        .filter(|key| match descriptions.get(**key) {
+        .filter(|v| match descriptions.get(&v.key) {
             Some(description) => description.trim().is_empty(),
-            None => !known.contains_key(**key),
+            None => !known.contains_key(&v.key),
         })
-        .map(|key| key.to_string())
+        .map(|v| match v.may_be_no_key() {
+            true => format!("the one on line {} (is it part of a value?)", v.line(text)),
+            false => v.key.to_string(),
+        })
         .collect();
     if !undescribed.is_empty() {
         bail!(
@@ -229,9 +232,12 @@ pub fn describe(args: DescribeArgs<'_>, vault: &UnlockedVault) -> Result<()> {
         project, env, key, ..
     } = args;
     let mut known = vault.keys(project, env)?.context("Environment not found")?;
-    let old = known
-        .remove(key)
-        .with_context(|| format!("{project}/{env} has no key {key}"))?;
+    let Some(old) = known.remove(key) else {
+        if known.is_empty() {
+            check_readable(vault, project, env)?;
+        }
+        bail!("{project}/{env} has no key {key}");
+    };
 
     let mut info = args.info;
     let old = old.as_ref();
@@ -264,7 +270,9 @@ struct Match<'a> {
 
 /// Prints the keys that any of the words applies to, starting with those that most apply to.
 pub fn find(args: FindArgs<'_>, vault: Option<&UnlockedVault>) -> Result<()> {
-    let words: Vec<_> = args.words.iter().map(|w| w.to_lowercase()).collect();
+    // An agent may quote all of them together.
+    let words = args.words.iter().flat_map(|arg| arg.split_whitespace());
+    let words: Vec<_> = words.map(str::to_lowercase).collect();
     let projects = list_all(vault)?;
     let mut found = vec![];
     for (project, envs) in &projects {
@@ -309,13 +317,38 @@ pub fn find(args: FindArgs<'_>, vault: Option<&UnlockedVault>) -> Result<()> {
         printed => printed?,
     }
     if found.is_empty() {
-        eprintln!("No keys found");
+        tell("No keys found");
     }
     for (_, secret, key, info) in &found {
         warn_about_expiry(secret, key, *info);
     }
+    for (project, envs) in &projects {
+        for (env, _) in envs.iter().filter(|(_, keys)| keys.is_empty()) {
+            let checked = vault.map(|vault| check_readable(vault, project, env));
+            if let Some(Err(e)) = checked {
+                tell(&format!("Warning: some keys can't be found. {e:#}"));
+            }
+        }
+    }
 
     Ok(())
+}
+
+/// Explains why an entry seems to have no keys, unless that is true. In a vault from an older envbro
+/// an entry can be any text.
+fn check_readable(vault: &UnlockedVault, project: &str, env: &str) -> Result<()> {
+    let secret = format!("{}/{}", escape(project), escape(env));
+    let unknown = || format!("The keys of {secret} are unknown");
+    let file = get_existing(vault, project, env)
+        .with_context(unknown)?
+        .file;
+    file.variables().map(|_| ()).with_context(|| {
+        format!(
+            "{}. To fix that, write its env file with `envbro set`, correct it and register it \
+             again",
+            unknown()
+        )
+    })
 }
 
 fn searchable_text(secret: &str, key: &Key, info: Option<&KeyInfo>) -> String {
@@ -364,8 +397,8 @@ fn key_text(secret: &str, key: &Key, info: Option<&KeyInfo>) -> String {
 
 fn warn_about_expiry(secret: &str, key: &Key, info: Option<&KeyInfo>) {
     if let Some(warning) = info.and_then(KeyInfo::expiry_warning) {
-        // Not a log message, which RUST_LOG could hide.
-        eprintln!("Warning: {} in {} {warning}", escape(key), escape(secret));
+        let (key, secret) = (escape(key), escape(secret));
+        tell(&format!("Warning: {key} in {secret} {warning}"));
     }
 }
 
@@ -380,7 +413,8 @@ pub fn run(args: RunArgs<'_>, vault: UnlockedVault) -> Result<u8> {
     }
     // The command may run for days, and doesn't need the vault's key for that.
     drop(vault);
-    let variables = env_file::parse(file.text()?)
+    let variables = file
+        .variables()
         .with_context(|| format!("Can't use {secret} as environment variables"))?;
     let variables: Vec<_> = variables
         .into_iter()
@@ -546,9 +580,11 @@ fn check_description(key: &Key, change: &InfoChange, old: Option<&KeyInfo>) -> R
 
 /// The person can take the suggestion as it is or change it.
 fn ask_description(key: &Key, suggested: &str) -> Result<String> {
+    // Shown with some characters escaped, but that is no change to store.
+    let shown = escape(suggested);
     let description: String = Input::with_theme(&ColorfulTheme::default())
         .with_prompt(format!("What is {key} for?"))
-        .with_initial_text(escape(suggested))
+        .with_initial_text(&shown)
         .validate_with(|text: &String| {
             if text.trim().is_empty() {
                 return Err("Say what the key is for, so that it can be found");
@@ -556,22 +592,29 @@ fn ask_description(key: &Key, suggested: &str) -> Result<String> {
             Ok(())
         })
         .interact_text()?;
-    Ok(description)
+    Ok(if description == shown {
+        suggested.to_owned()
+    } else {
+        description
+    })
 }
 
 /// Asks for the value, or takes what is piped in, up to a line break at the end.
 fn read_value(key: &Key) -> Result<Zeroizing<String>> {
+    let max_len = MAX_VARIABLE_LEN.saturating_sub(key.len() + "=\0".len());
+    let too_long =
+        || anyhow!("The value is longer than {max_len} bytes, the most that {key} can have");
     let stdin = std::io::stdin();
     let mut value = if stdin.is_terminal() {
         let prompt = Password::new().with_prompt(format!("Value of {key}"));
         Zeroizing::new(prompt.interact()?)
     } else {
         // Room for all of it, because moving it would leave a copy in memory.
-        let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_VALUE_LEN + 1));
-        let limit = MAX_VALUE_LEN as u64 + 1;
-        stdin.lock().take(limit).read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_VALUE_LEN {
-            bail!("The value is longer than {MAX_VALUE_LEN} bytes, the most a key can have");
+        let limit = max_len + "\r\n".len() + 1;
+        let mut bytes = Zeroizing::new(Vec::with_capacity(limit));
+        stdin.lock().take(limit as u64).read_to_end(&mut bytes)?;
+        if bytes.len() == limit {
+            return Err(too_long());
         }
         let text = std::str::from_utf8(&bytes).ok();
         Zeroizing::new(text.context("The value is not valid UTF-8")?.to_owned())
@@ -584,6 +627,9 @@ fn read_value(key: &Key) -> Result<Zeroizing<String>> {
     }
     if value.is_empty() {
         bail!("The value is empty. Give it on stdin");
+    }
+    if value.len() > max_len {
+        return Err(too_long());
     }
     if value.contains('\0') {
         bail!("The value has a NUL character, which no environment variable can hold");

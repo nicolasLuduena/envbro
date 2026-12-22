@@ -13,6 +13,19 @@ pub struct Variable {
     span: Range<usize>,
 }
 
+impl Variable {
+    /// The line of `text`, which it was read from, where it starts.
+    pub fn line(&self, text: &str) -> usize {
+        line_at(text, self.span.start)
+    }
+
+    /// Whether this may be the last line of a longer value in Base64 that lacks its quotes. Then
+    /// `key` is a part of that value.
+    pub fn may_be_no_key(&self) -> bool {
+        matches!(self.value.as_str(), "" | "=")
+    }
+}
+
 /// All variables in the order of the file. If a key is there twice, the last one counts.
 ///
 /// Errors give the line, but never what is in it.
@@ -30,7 +43,7 @@ pub fn parse(text: &str) -> Result<Vec<Variable>> {
             continue;
         }
         let (variable, len) = parse_assignment(rest, at).map_err(|e| {
-            let line = 1 + text[..at].matches('\n').count();
+            let line = line_at(text, at);
             anyhow!("Line {line} of the env file {e}")
         })?;
         found.push(variable);
@@ -151,6 +164,10 @@ fn quote(value: &str) -> String {
 
 fn blank_len(text: &str, blank: impl Fn(char) -> bool) -> usize {
     text.len() - text.trim_start_matches(blank).len()
+}
+
+fn line_at(text: &str, at: usize) -> usize {
+    1 + text[..at].matches('\n').count()
 }
 
 /// Without the line break.

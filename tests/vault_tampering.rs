@@ -64,7 +64,7 @@ fn extreme_argon2_costs_are_refused() {
     for (cost, value) in [("memory_kib", 3 << 20), ("iterations", u32::MAX)] {
         let sb = Sandbox::new();
         sb.register("web", "dev", "A=1");
-        edit(&sb, |json| json["key"]["argon2id"][cost] = value.into());
+        edit(&sb, |json| json["keys"][0]["argon2id"][cost] = value.into());
         let out = capped(&sb, &["run", "web/dev", "--", "true"]);
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         assert!(text(&out).contains("Argon2"), "{out:?}");

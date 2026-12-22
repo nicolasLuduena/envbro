@@ -1,13 +1,13 @@
 //! The vault key, and how a passphrase protects it.
 //!
 //! A vault has one random [`VaultKey`], which encrypts every entry. The passphrase never encrypts
-//! an entry: it only opens the [`SealedKey`], the form in which the vault key is stored.
+//! an entry: it only opens a [`SealedKey`], the form in which the vault key is stored.
 
 use aes_gcm::{
     aead::{rand_core::RngCore, Aead, AeadCore, KeyInit, OsRng, Payload},
     Aes256Gcm, Nonce,
 };
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,14 @@ const NONCE_LEN: usize = 12;
 const MAX_MEMORY_KIB: u32 = 1024 * 1024;
 const MAX_ITERATIONS: u32 = 64;
 const MAX_PARALLELISM: u32 = 64;
-const SEALED_KEY_CONTEXT: &[u8] = b"envbro vault key";
+/// Each one is an Argon2 run for a wrong passphrase.
+const MAX_SEALED_KEYS: usize = 8;
+const SEALED_KEY_CONTEXT: &[u8] = b"envbro vault key, version 2";
+/// In a version 1 vault anybody can change the names. With a context of its own, the key of a
+/// newer vault doesn't open in a file that claims to be version 1.
+const SEALED_KEY_CONTEXT_V1: &[u8] = b"envbro vault key";
+
+const WRONG_PASSPHRASE: &str = "Wrong passphrase: it doesn't open this vault";
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut bytes = [0u8; N];
@@ -69,7 +76,8 @@ impl VaultKey {
     }
 }
 
-/// The vault key encrypted with a passphrase, safe to store.
+/// The vault key encrypted with a passphrase, safe to store. A vault can have several, and any of
+/// their passphrases opens it.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct SealedKey {
     /// Stored, so that a vault still opens if the defaults change.
@@ -78,6 +86,9 @@ pub struct SealedKey {
     salt: [u8; 16],
     #[serde(with = "hex")]
     key: Vec<u8>,
+    /// What a newer envbro says about it, kept as it is.
+    #[serde(flatten)]
+    other: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -101,20 +112,47 @@ impl SealedKey {
             argon2id,
             salt,
             key: sealed,
+            other: Default::default(),
         })
     }
 
-    pub fn open(&self, passphrase: &SecretString) -> Result<VaultKey> {
-        let key = derive_key(passphrase, &self.salt, &self.argon2id)?
-            .decrypt(&self.key, SEALED_KEY_CONTEXT)
-            .map(Zeroizing::new)
-            .map_err(|_| anyhow!("Wrong passphrase: it doesn't open this vault"))?;
+    /// The vault key from the first of these that the passphrase opens.
+    pub fn open_any(sealed: &[Self], passphrase: &SecretString) -> Result<VaultKey> {
+        if sealed.len() > MAX_SEALED_KEYS {
+            bail!("The vault has too many sealed keys, so it may have been tampered with");
+        }
+        for sealed in sealed {
+            let sealing_key = derive_key(passphrase, &sealed.salt, &sealed.argon2id)?;
+            if let Some(key) = sealed.open_with(&sealing_key, SEALED_KEY_CONTEXT)? {
+                return Ok(key);
+            }
+        }
+        bail!(WRONG_PASSPHRASE)
+    }
+
+    /// Opens the sealed key of a version 1 vault, and seals it as newer vaults have it.
+    pub fn upgrade_v1(&self, passphrase: &SecretString) -> Result<(VaultKey, Self)> {
+        let sealing_key = derive_key(passphrase, &self.salt, &self.argon2id)?;
+        let key = self.open_with(&sealing_key, SEALED_KEY_CONTEXT_V1)?;
+        let key = key.context(WRONG_PASSPHRASE)?;
+        let sealed = Self {
+            key: sealing_key.encrypt(&*key.0, SEALED_KEY_CONTEXT)?,
+            ..self.clone()
+        };
+        Ok((key, sealed))
+    }
+
+    /// `None` if it is another passphrase.
+    fn open_with(&self, sealing_key: &VaultKey, context: &[u8]) -> Result<Option<VaultKey>> {
+        let Ok(key) = sealing_key.decrypt(&self.key, context).map(Zeroizing::new) else {
+            return Ok(None);
+        };
         let mut bytes = Zeroizing::new([0u8; 32]);
         if key.len() != bytes.len() {
             bail!("The vault key has the wrong length");
         }
         bytes.copy_from_slice(&key);
-        Ok(VaultKey(bytes))
+        Ok(Some(VaultKey(bytes)))
     }
 }
 
@@ -145,6 +183,7 @@ fn derive_key(passphrase: &SecretString, salt: &[u8], cost: &Argon2Cost) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::slice::from_ref;
 
     #[test]
     fn data_opens_only_with_its_key_and_context() {
@@ -167,8 +206,11 @@ mod tests {
         let stored = serde_json::to_string(&sealed).unwrap();
         let sealed: SealedKey = serde_json::from_str(&stored).unwrap();
 
-        let opened = sealed.open(&SecretString::from("i'm batman")).unwrap();
+        let right = SecretString::from("i'm batman");
+        let opened = SealedKey::open_any(from_ref(&sealed), &right).unwrap();
         assert_eq!(opened.decrypt(&encrypted, b"").unwrap(), b"secret data");
-        assert!(sealed.open(&SecretString::from("i'm batmam")).is_err());
+        assert!(sealed.upgrade_v1(&right).is_err());
+        assert!(SealedKey::open_any(from_ref(&sealed), &"i'm batmam".into()).is_err());
+        assert!(SealedKey::open_any(&vec![sealed; 9], &right).is_err());
     }
 }

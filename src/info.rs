@@ -2,6 +2,7 @@
 //! which one they need.
 
 use anyhow::{bail, Context, Error, Result};
+use clap::Args;
 use jiff::{civil::Date, ZonedDateTime};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
@@ -9,6 +10,7 @@ use std::str::FromStr;
 const WARN_DAYS_BEFORE: i32 = 14;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KeyInfo {
     /// What the key is for. Never blank.
     pub description: String,
@@ -22,16 +24,27 @@ pub struct KeyInfo {
     pub tags: Vec<String>,
 }
 
-/// The parts of a [`KeyInfo`] to set. The others stay as they are.
-#[derive(Clone, Debug, Default, PartialEq)]
+// The parts of a `KeyInfo` to set. The others stay as they are, and a blank text removes one. No doc
+// comment, because clap would show it as the help of the commands that take these options.
+#[derive(Args, Clone, Debug, Default, PartialEq)]
 pub struct InfoChange {
+    /// What the key is for, such as "publishing releases"
+    #[arg(long, value_name = "TEXT")]
     pub description: Option<String>,
-    /// Blank removes it, as with `access` and `applies_to`.
+    /// Whose key it is
+    #[arg(long, value_name = "TEXT")]
     pub account: Option<String>,
+    /// What it can do, such as "read-only"
+    #[arg(long, value_name = "TEXT")]
     pub access: Option<String>,
+    /// The environment, repo or host it works for
+    #[arg(long, value_name = "TEXT")]
     pub applies_to: Option<String>,
+    /// Last day on which it works, or `never`
+    #[arg(long, value_name = "YYYY-MM-DD")]
     pub expires: Option<Expiry>,
-    /// Replaces all tags.
+    /// Another word to find it by. Can be given several times, and replaces all tags it had
+    #[arg(long = "tag", value_name = "TAG")]
     pub tags: Option<Vec<String>>,
 }
 
@@ -50,6 +63,8 @@ impl FromStr for Expiry {
         }
         let date = Date::strptime("%Y-%m-%d", text)
             .ok()
+            // `27-3-1` would be in the year 27.
+            .filter(|date| date.to_string() == text)
             .context("an expiry date is given as YYYY-MM-DD, or `never`")?;
         Ok(Self::On(date))
     }
@@ -142,7 +157,14 @@ mod tests {
 
     #[test]
     fn dates_that_do_not_exist_are_rejected() {
-        for bad in ["2027-02-29", "2027-13-01", "01/03/2027", "tomorrow", ""] {
+        for bad in [
+            "2027-02-29",
+            "2027-13-01",
+            "01/03/2027",
+            "27-3-1",
+            "tomorrow",
+            "",
+        ] {
             assert!(bad.parse::<Expiry>().is_err(), "{bad:?}");
         }
     }

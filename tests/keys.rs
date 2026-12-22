@@ -119,6 +119,43 @@ fn a_value_that_is_missing_or_too_long_is_refused() {
     }
 }
 
+/// Linux allows 128 KiB for `KEY=value` and the NUL at its end.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_longest_value_that_is_accepted_can_be_used() {
+    let sb = Sandbox::new();
+    let longest = 128 * 1024 - "KEY=".len() - 1;
+    let args = ["add", "web/dev", "KEY", "--description", "x"];
+    let out = sb.feed(PASS, &args, "x".repeat(longest + 1));
+    assert!(!out.status.success(), "{out:?}");
+    sb.add("web/dev", "KEY", &"x".repeat(longest), &[]);
+    let out = sb.run(PASS, &["run", "web/dev", "--", "true"]);
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn words_can_be_given_in_one_argument() {
+    let sb = Sandbox::new();
+    sb.add("github/envbro", "TOKEN", "x", &["--tag", "push"]);
+    assert_eq!(sb.find(&["github push  envbro"]).len(), 1);
+    assert_eq!(sb.find(&[" "]).len(), 1);
+}
+
+/// It is how the last line of a longer value in Base64 looks, if it has no quotes.
+#[test]
+fn a_line_that_may_be_the_end_of_a_value_is_not_printed() {
+    let sb = Sandbox::new();
+    for end in ["c2VjcmV0dmFsdWU==", "c2VjcmV0dmFsdWU="] {
+        let path = sb.source(&format!("KEY=abcd\n{end}\n"));
+        let out = sb.run(PASS, &["register", "web", "dev", "--path", &path]);
+        assert!(!out.status.success(), "{out:?}");
+        assert!(!text(&out).contains("c2Vj"), "{out:?}");
+        for part in ["KEY", "line 2"] {
+            assert!(text(&out).contains(part), "{out:?}");
+        }
+    }
+}
+
 #[test]
 fn keys_added_to_one_secret_at_once_are_all_kept() {
     let sb = Sandbox::new();
@@ -176,6 +213,24 @@ mod at_a_terminal {
         let key = sb.found("web/dev", "KEY");
         assert_eq!(field(&key, "description"), Some("publishing releases"));
         sb.assert_env("KEY=typed-canary\n");
+    }
+
+    /// The question shows some characters escaped, but that is no change by the person.
+    #[test]
+    fn a_suggestion_that_is_accepted_is_stored_as_it_was() {
+        let sb = Sandbox::new();
+        let suggested = "cafe\u{301} \u{1f469}\u{200d}\u{1f4bb}";
+        let args = ["add", "web/dev", "KEY", "--description", suggested];
+        let mut terminal = Terminal::start(&sb, Some(PASS), &sb.vault(), &args);
+        assert!(terminal.waits());
+        terminal.enter("");
+        assert!(terminal.waits());
+        terminal.enter("x");
+        assert!(terminal.exit().0.success());
+        let key = sb.found("web/dev", "KEY");
+        assert_eq!(field(&key, "description"), Some(suggested));
+        let out = sb.run(PASS, &["find", "KEY"]);
+        assert!(text(&out).contains("cafe\u{301}"), "{out:?}");
     }
 
     #[test]

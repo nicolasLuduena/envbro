@@ -3,21 +3,25 @@
 //! At a terminal, the command gets a pseudo-terminal of its own, with envbro in between. Everywhere
 //! else its output goes through one pipe for stdout and one for stderr.
 
-use crate::escape::escape;
+use crate::escape::{escape, tell};
 use crate::mask::{Masker, Patterns};
 use anyhow::{Context, Result};
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::{Errno, FdFlags};
-use rustix::process::{getpgrp, kill_process, kill_process_group, Pid, Signal};
+use rustix::pipe::PIPE_BUF;
+use rustix::process::{
+    getpgrp, getpid, kill_process, kill_process_group, waitid, Pid, Signal, WaitId, WaitIdOptions,
+};
 use rustix::pty::OpenptFlags;
 use rustix::termios::{OptionalActions, Termios};
 use signal_hook::consts::{SIGCHLD, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH};
-use signal_hook::iterator::{backend::SignalDelivery, exfiltrator::SignalOnly};
+use signal_hook::iterator::{backend::SignalDelivery, exfiltrator::WithRawSiginfo};
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{ErrorKind, IsTerminal, Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -27,6 +31,11 @@ use std::sync::Arc;
 const PEEK_AFTER: Timespec = Timespec {
     tv_sec: 0,
     tv_nsec: 50_000_000,
+};
+/// How long the last output may wait for its reader once a signal has asked envbro to end.
+const GIVE_UP_AFTER: Timespec = Timespec {
+    tv_sec: 1,
+    tv_nsec: 0,
 };
 /// After the command has ended. More than a terminal can hold, but others may keep writing to it.
 const MAX_READS_AT_END: usize = 64;
@@ -45,29 +54,58 @@ pub fn run(command: &[OsString], variables: &[(String, String)]) -> Result<u8> {
 
     // Before the command starts, so that none is missed.
     let (read, write) = UnixStream::pair()?;
-    let watched = [SIGCHLD, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH];
-    let mut signals = SignalDelivery::with_pipe(read, write, SignalOnly, watched)?;
+    let ending = [SIGHUP, SIGINT, SIGQUIT, SIGTERM];
+    // Those that are ignored, as after `nohup`, stay that way for envbro and the command.
+    let ending = ending.into_iter().filter(|signal| !is_ignored(*signal));
+    let watched = ending.chain([SIGCHLD, SIGWINCH]);
+    let mut signals = SignalDelivery::with_pipe(read, write, WithRawSiginfo, watched)?;
 
     let at_terminal = is_at_terminal();
-    let mut session = if at_terminal {
+    let session = if at_terminal {
         Session::at_terminal(command, &patterns)
     } else {
         Session::with_pipes(command, &patterns)
-    }
-    .with_context(|| format!("Failed to run {}", escape(&program.to_string_lossy())))?;
-    let _raw = at_terminal.then(RawMode::start).transpose()?;
+    };
+    let failed = || format!("Failed to run {}", escape(&program.to_string_lossy()));
+    let mut session = match session.with_context(failed) {
+        Ok(session) => session,
+        // Only starting the command gives this kind of error.
+        Err(e) => match e.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
+            Some(kind) => {
+                tell(&format!("Error: {e:#}"));
+                let not_found = kind == ErrorKind::NotFound;
+                return Ok(if not_found { 127 } else { 126 });
+            }
+            None => return Err(e),
+        },
+    };
+    let mut raw = at_terminal.then(RawMode::start).transpose()?;
 
-    let status = loop {
+    loop {
         session.wait(signals.get_read())?;
         for signal in signals.pending() {
-            session.pass_on_signal(signal);
+            session.receive(signal.si_signo, signal.si_code)?;
         }
-        if let Some(status) = session.finished()? {
-            break status;
+        if session.has_stopped() {
+            // Then the shell notices, and the person can use the terminal until `fg`.
+            drop(raw.take());
+            kill_process(getpid(), Signal::STOP)?;
+            raw = Some(RawMode::start()?);
+            session.go_on();
         }
-    };
-    let code = status.code().or(status.signal().map(|signal| 128 + signal));
-    Ok(code.and_then(|code| u8::try_from(code).ok()).unwrap_or(1))
+        if let Some(code) = session.finished()? {
+            return Ok(code);
+        }
+    }
+}
+
+fn is_ignored(signal: i32) -> bool {
+    // SAFETY: all zeros are valid for this struct, and without a new action this only reads.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &mut action) == 0
+            && action.sa_sigaction == libc::SIG_IGN
+    }
 }
 
 /// Whether a person sees the output and types the input. Not for a job in the background, which
@@ -90,6 +128,21 @@ struct Session {
     own_terminal: bool,
     /// Leads to that terminal, until it is hung up.
     keyboard: Option<Keyboard>,
+    /// Whether the command is stopped, and envbro has yet to stop too.
+    stopped: bool,
+    /// Whether a signal has asked envbro to end.
+    ending: bool,
+    /// The exit code if a signal ended envbro after the command had ended.
+    interrupted: Option<u8>,
+}
+
+/// What there is to do.
+enum Event {
+    Signal,
+    /// The output with this index has more, or its reader takes more.
+    Output(usize),
+    Reader(usize),
+    Keyboard,
 }
 
 impl Session {
@@ -104,11 +157,14 @@ impl Session {
             child,
             status: None,
             outputs: vec![
-                Output::new(stdout.into(), std::io::stdout(), patterns)?,
-                Output::new(stderr.into(), std::io::stderr(), patterns)?,
+                Output::new(stdout.into(), rustix::stdio::stdout(), patterns)?,
+                Output::new(stderr.into(), rustix::stdio::stderr(), patterns)?,
             ],
             own_terminal: false,
             keyboard: None,
+            stopped: false,
+            ending: false,
+            interrupted: None,
         })
     }
 
@@ -134,9 +190,11 @@ impl Session {
         // Closes our copies of its side. The output doesn't end as long as one is open.
         drop(command);
 
-        let mut outputs = vec![Output::new(ours.try_clone()?, std::io::stdout(), patterns)?];
+        let stdout = rustix::stdio::stdout();
+        let mut outputs = vec![Output::new(ours.try_clone()?, stdout, patterns)?];
         if let Some(stderr) = child.stderr.take() {
-            outputs.push(Output::new(stderr.into(), std::io::stderr(), patterns)?);
+            let to = rustix::stdio::stderr();
+            outputs.push(Output::new(stderr.into(), to, patterns)?);
         }
         Ok(Self {
             child,
@@ -148,41 +206,65 @@ impl Session {
                 typed: vec![],
                 ended: false,
             }),
+            stopped: false,
+            ending: false,
+            interrupted: None,
         })
     }
 
     /// Waits until something happens, and passes input and output on.
     fn wait(&mut self, signals: impl AsFd) -> Result<()> {
         let stdin = std::io::stdin();
+        let mut events = vec![Event::Signal];
         let mut fds = vec![PollFd::new(&signals, PollFlags::IN)];
-        for source in self.outputs.iter().filter_map(|o| o.source.as_ref()) {
-            fds.push(PollFd::new(source, PollFlags::IN));
+        for (i, output) in self.outputs.iter().enumerate() {
+            // Nothing new is read before the reader took the last piece.
+            if !output.pending.is_empty() {
+                events.push(Event::Reader(i));
+                fds.push(PollFd::new(&output.reader, PollFlags::OUT));
+            } else if let Some(source) = &output.source {
+                events.push(Event::Output(i));
+                fds.push(PollFd::new(source, PollFlags::IN));
+            }
         }
-        let input = fds.len();
         match &self.keyboard {
-            // Nothing new is read before the terminal took the last input.
-            Some(k) if !k.typed.is_empty() => fds.push(PollFd::new(&k.terminal, PollFlags::OUT)),
-            Some(k) if !k.ended => fds.push(PollFd::new(&stdin, PollFlags::IN)),
+            // As with the output.
+            Some(k) if !k.typed.is_empty() => {
+                events.push(Event::Keyboard);
+                fds.push(PollFd::new(&k.terminal, PollFlags::OUT));
+            }
+            Some(k) if !k.ended => {
+                events.push(Event::Keyboard);
+                fds.push(PollFd::new(&stdin, PollFlags::IN));
+            }
             _ => {}
         }
+
+        let giving_up = self.status.is_some() && self.is_ending();
         let peek = self.own_terminal && self.outputs.iter().any(|o| o.peek);
-        let count = match poll(&mut fds, peek.then_some(&PEEK_AFTER)) {
+        let timeout = if giving_up {
+            Some(&GIVE_UP_AFTER)
+        } else {
+            peek.then_some(&PEEK_AFTER)
+        };
+        let count = match poll(&mut fds, timeout) {
             Err(Errno::INTR) => return Ok(()),
             count => count?,
         };
         let ready: Vec<bool> = fds.iter().map(|fd| !fd.revents().is_empty()).collect();
-
         if count == 0 {
+            if giving_up {
+                self.outputs.iter_mut().for_each(Output::give_up);
+            }
             self.outputs.iter_mut().for_each(Output::peek);
         }
-        let open = self.outputs.iter_mut().filter(|o| o.source.is_some());
-        for (output, ready) in open.zip(&ready[1..input]) {
-            if *ready {
-                output.pass_on();
+        for (event, _) in events.iter().zip(ready).filter(|(_, ready)| *ready) {
+            match event {
+                Event::Signal => {}
+                Event::Output(i) => drop(self.outputs[*i].read()),
+                Event::Reader(i) => self.outputs[*i].write(),
+                Event::Keyboard => self.keyboard.iter_mut().for_each(Keyboard::pass_on),
             }
-        }
-        if ready.get(input) == Some(&true) {
-            self.keyboard.iter_mut().for_each(Keyboard::pass_on);
         }
         if self.outputs[0].unwanted {
             self.keyboard = None;
@@ -190,27 +272,38 @@ impl Session {
         Ok(())
     }
 
-    fn pass_on_signal(&mut self, signal: i32) {
-        let signal = match signal {
+    /// Handles a signal. `code` tells who sent it.
+    fn receive(&mut self, signal: i32, code: i32) -> Result<()> {
+        let passed_on = match signal {
             SIGWINCH => {
-                if let Some(keyboard) = &self.keyboard {
-                    // The command can do without.
-                    let _ = copy_size(&keyboard.terminal);
-                }
-                return;
+                self.copy_size();
+                return Ok(());
             }
-            // A terminal sends the signals of Ctrl-C and Ctrl-\ to the command as well.
-            SIGINT | SIGQUIT if !self.own_terminal && File::open("/dev/tty").is_ok() => return,
             SIGHUP => Signal::HUP,
             SIGINT => Signal::INT,
             SIGQUIT => Signal::QUIT,
             SIGTERM => Signal::TERM,
-            _ => return,
+            _ => return Ok(()),
         };
+        // Commands often go on after a Ctrl-C.
+        self.ending |= matches!(signal, SIGHUP | SIGTERM);
         // Once it was waited for, another process may have its id.
+        self.update_status()?;
         if self.status.is_some() {
-            return;
+            self.ending = true;
+            self.interrupted = u8::try_from(128 + signal).ok();
+            return Ok(());
         }
+        // A terminal sends the signals of Ctrl-C and Ctrl-\ to the command as well.
+        let from_process = matches!(code, libc::SI_USER | libc::SI_QUEUE);
+        if matches!(signal, SIGINT | SIGQUIT) && !self.own_terminal && !from_process {
+            return Ok(());
+        }
+        self.kill(passed_on);
+        Ok(())
+    }
+
+    fn kill(&self, signal: Signal) {
         let pid = Pid::from_child(&self.child);
         // Fails if it has just ended, which is fine.
         let _ = if self.own_terminal {
@@ -220,20 +313,71 @@ impl Session {
         };
     }
 
-    /// The status, once the command has ended and all of its output was passed on.
-    fn finished(&mut self) -> Result<Option<ExitStatus>> {
+    fn copy_size(&self) {
+        if let Some(keyboard) = &self.keyboard {
+            // The command can do without.
+            let _ = copy_size(&keyboard.terminal);
+        }
+    }
+
+    /// Whether the command was stopped, as with SIGSTOP, and all it printed was passed on. Without a
+    /// terminal of its own it is in the same job as envbro, and whoever runs that takes care of it.
+    fn has_stopped(&mut self) -> bool {
+        if !self.own_terminal || self.status.is_some() {
+            return false;
+        }
+        let pid = Pid::from_child(&self.child);
+        let options = WaitIdOptions::STOPPED | WaitIdOptions::NOHANG;
+        // Tells it only once.
+        self.stopped |= waitid(WaitId::Pid(pid), options).is_ok_and(|stopped| stopped.is_some());
+        self.stopped
+            && self
+                .outputs
+                .iter_mut()
+                .all(|output| output.pending.is_empty() && !output.read())
+    }
+
+    /// After envbro was stopped together with the command.
+    fn go_on(&mut self) {
+        self.stopped = false;
+        self.copy_size();
+        self.kill(Signal::CONT);
+    }
+
+    /// Whether a signal keeps envbro from waiting for others once the command has ended.
+    fn is_ending(&self) -> bool {
+        let signal = self.status.and_then(|status| status.signal());
+        self.ending || matches!(signal, Some(SIGINT | SIGQUIT))
+    }
+
+    fn update_status(&mut self) -> Result<()> {
         if self.status.is_none() {
             self.status = self.child.try_wait()?;
         }
-        if self.status.is_some() && self.own_terminal {
-            // As at any terminal, don't wait for processes it left in the background.
+        Ok(())
+    }
+
+    /// The exit code, once the command has ended and all of its output was passed on.
+    fn finished(&mut self) -> Result<Option<u8>> {
+        self.update_status()?;
+        let Some(status) = self.status else {
+            return Ok(None);
+        };
+        // Processes in the background may still use its output. With pipes, envbro waits for them,
+        // as `| cat` would. A terminal doesn't.
+        if self.own_terminal || self.is_ending() {
             for output in &mut self.outputs {
-                let _ = (0..MAX_READS_AT_END).try_for_each(|_| output.pass_on().then_some(()));
+                let _ = (0..MAX_READS_AT_END).try_for_each(|_| output.read().then_some(()));
                 output.end();
             }
         }
-        let ended = self.outputs.iter().all(|o| o.source.is_none());
-        Ok(self.status.filter(|_| ended))
+        let passed_on = |o: &Output| o.source.is_none() && o.pending.is_empty();
+        if !self.outputs.iter().all(passed_on) {
+            return Ok(None);
+        }
+        let code = status.code().or(status.signal().map(|signal| 128 + signal));
+        let code = code.and_then(|code| u8::try_from(code).ok()).unwrap_or(1);
+        Ok(Some(self.interrupted.unwrap_or(code)))
     }
 }
 
@@ -241,37 +385,40 @@ impl Session {
 struct Output {
     /// Never blocks. `None` once it has ended.
     source: Option<File>,
-    sink: Box<dyn Write>,
+    /// May block, or not: others can use it too, so envbro doesn't change that.
+    reader: BorrowedFd<'static>,
     masker: Masker,
+    /// Not yet taken by the reader.
+    pending: VecDeque<u8>,
     /// Whether to look at what the masker holds back if nothing more arrives.
     peek: bool,
-    /// Whether nobody takes it any more.
+    /// Whether nobody reads it any more.
     unwanted: bool,
 }
 
 impl Output {
-    fn new(source: OwnedFd, sink: impl Write + 'static, patterns: &Arc<Patterns>) -> Result<Self> {
+    fn new(source: OwnedFd, reader: BorrowedFd<'static>, patterns: &Arc<Patterns>) -> Result<Self> {
         rustix::io::ioctl_fionbio(&source, true)?;
         Ok(Self {
             source: Some(source.into()),
-            sink: Box::new(sink),
+            reader,
             masker: Masker::new(patterns.clone()),
+            pending: VecDeque::new(),
             peek: false,
             unwanted: false,
         })
     }
 
     /// Returns whether there was anything.
-    fn pass_on(&mut self) -> bool {
+    fn read(&mut self) -> bool {
         let Some(source) = &mut self.source else {
             return false;
         };
         let mut buffer = [0; 64 * 1024];
         match source.read(&mut buffer) {
             Ok(n @ 1..) => {
-                let printable = self.masker.push(&buffer[..n]);
+                self.pending.extend(self.masker.push(&buffer[..n]));
                 self.peek = true;
-                self.print(&printable);
                 true
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => false,
@@ -285,26 +432,32 @@ impl Output {
 
     fn peek(&mut self) {
         self.peek = false;
-        let printable = self.masker.peek();
-        self.print(&printable);
+        self.pending.extend(self.masker.peek());
     }
 
     fn end(&mut self) {
-        self.source = None;
-        let printable = self.masker.finish();
-        self.print(&printable);
+        if self.source.take().is_some() {
+            self.pending.extend(self.masker.finish());
+        }
     }
 
-    fn print(&mut self, text: &[u8]) {
-        if text.is_empty() || self.unwanted {
-            return;
-        }
-        let printed = self.sink.write_all(text).and_then(|()| self.sink.flush());
-        if printed.is_err() {
+    /// Only for when the reader is ready. A pipe then takes this many bytes without blocking.
+    fn write(&mut self) {
+        let (piece, _) = self.pending.as_slices();
+        match rustix::io::write(self.reader, &piece[..piece.len().min(PIPE_BUF)]) {
+            Ok(n) => drop(self.pending.drain(..n)),
+            Err(Errno::INTR | Errno::AGAIN) => {}
             // The command finds out when it writes again, as it would without envbro.
-            self.unwanted = true;
-            self.source = None;
+            Err(_) => {
+                self.unwanted = true;
+                self.give_up();
+            }
         }
+    }
+
+    fn give_up(&mut self) {
+        self.source = None;
+        self.pending.clear();
     }
 }
 

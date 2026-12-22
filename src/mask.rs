@@ -25,13 +25,21 @@ impl Patterns {
     pub fn new<'a>(values: impl IntoIterator<Item = &'a str>) -> Self {
         let mut found = vec![];
         for value in values {
+            // At the start, a line break would hold back the end of every line.
+            let value = value.trim_start_matches(['\r', '\n']);
+            if value.trim().is_empty() {
+                continue;
+            }
             // A terminal ends lines with CRLF, whatever the command wrote.
             let unix = value.replace("\r\n", "\n");
-            let forms = [value.to_owned(), unix.replace('\n', "\r\n"), unix];
-            found.extend(forms.into_iter().filter(|form| !form.trim().is_empty()));
+            found.extend([value.to_owned(), unix.replace('\n', "\r\n"), unix]);
+            found.extend([true, false].map(|unicode| quoted(value, unicode)));
             // Commands print lines one by one, indented or with line numbers.
-            let lines = value.lines().map(str::trim);
-            found.extend(lines.filter(|l| l.len() >= MIN_LEN).map(str::to_owned));
+            let lines = value.lines();
+            // In case the value is quoted in yet another way.
+            let pieces = value.split(|c: char| c == '\'' || c.is_control() || !c.is_ascii());
+            let parts = lines.chain(pieces).map(str::trim);
+            found.extend(parts.filter(|p| p.len() >= MIN_LEN).map(str::to_owned));
         }
         found.sort_unstable();
         found.dedup();
@@ -49,6 +57,47 @@ impl Patterns {
             .collect();
         Self { all, starting_with }
     }
+}
+
+/// What GNU coreutils such as `printenv` print between the outer quotes if stdout is a terminal, so
+/// that a shell can read it. In some locales, characters outside of ASCII are not printable.
+fn quoted(value: &str, unicode: bool) -> String {
+    let mut quoted = String::new();
+    // Inside of `$'...'`, which has the escapes.
+    let mut escaping = false;
+    for c in value.chars() {
+        let printable = c == ' ' || c.is_ascii_graphic() || (unicode && !c.is_control());
+        if c == '\'' {
+            quoted += r"'\''";
+            escaping = false;
+        } else if printable {
+            if escaping {
+                quoted += "''";
+                escaping = false;
+            }
+            quoted.push(c);
+        } else {
+            if !escaping {
+                quoted += "'$'";
+                escaping = true;
+            }
+            match c {
+                '\x07' => quoted += r"\a",
+                '\x08' => quoted += r"\b",
+                '\x0b' => quoted += r"\v",
+                '\x0c' => quoted += r"\f",
+                '\n' => quoted += r"\n",
+                '\r' => quoted += r"\r",
+                '\t' => quoted += r"\t",
+                _ => {
+                    for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                        quoted += &format!("\\{byte:03o}");
+                    }
+                }
+            }
+        }
+    }
+    quoted
 }
 
 /// Masks one stream, which arrives in pieces of any size.
@@ -159,11 +208,11 @@ impl Masker {
 
 /// Not the characters that come before numbers in escape codes, such as `[` and `;`.
 fn may_come_before(byte: u8) -> bool {
-    byte.is_ascii_whitespace() || b"=:\"',".contains(&byte)
+    byte.is_ascii_whitespace() || b"\0=:\"',".contains(&byte)
 }
 
 fn may_come_after(byte: u8) -> bool {
-    byte.is_ascii_whitespace() || b"\"',.)\x1b".contains(&byte)
+    byte.is_ascii_whitespace() || b"\0\"',.)\x1b".contains(&byte)
 }
 
 #[cfg(test)]
@@ -225,6 +274,26 @@ mod tests {
         let text = "\x1b[1;31m2021-11-01 v1.1\x1b[0;1;1m x1 1x\x1b[1;1H";
         assert_eq!(mask(&["1"], text), text);
         assert_eq!(mask(&[" "], "a b"), "a b");
+        assert_eq!(mask(&["80"], "PORT=80\080\0"), "PORT=***\0***\0");
+    }
+
+    #[test]
+    fn values_quoted_for_a_shell_are_masked() {
+        let text = r#"A='it'\''s-"hunter2'"#;
+        assert_eq!(mask(&["it's-\"hunter2"], text), "A='***'");
+        let text = r"A=''$'\t\033''hunter2'$'\303\261' B='it'";
+        assert_eq!(mask(&["\t\x1bhunter2ñ"], text), "A='***' B='it'");
+        // Quoted in another way.
+        let text = r#"A='it'"'"'s-"hunter2'"#;
+        assert_eq!(mask(&["it's-\"hunter2"], text), r#"A='it'"'"'***'"#);
+    }
+
+    #[test]
+    fn a_value_that_starts_with_a_line_break_does_not_hold_back_lines() {
+        let mut masker = masker(&["\nhunter2", "\r\nx"]);
+        assert_eq!(masker.push(b"ready\n"), b"ready\n");
+        assert_eq!(masker.push(b"ready\r\n"), b"ready\r\n");
+        assert_eq!(masker.push(b"\nhunter2 x "), b"\n*** *** ");
     }
 
     /// Against a much simpler way to do it, on all of the output at once.

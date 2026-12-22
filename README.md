@@ -38,7 +38,7 @@ github/envbro-release   GITHUB_TOKEN
   for: publishing releases   expires: 2027-03-01   tags: push
 ```
 
-This searches names, descriptions and other metadata, but not values, and never prints a value. It prints every key that any of the words applies to, starting with the best match. Without words it prints all keys, and with `--json` it prints them as a JSON array.
+This searches names, descriptions and other metadata, but not values, and never prints a value. You can quote the words together or not. It prints every key that any of the words applies to, starting with the best match. Without words it prints all keys, and with `--json` it prints them as a JSON array.
 
 `find` and `run` warn on stderr about keys that have expired or expire within 14 days.
 
@@ -48,18 +48,21 @@ This searches names, descriptions and other metadata, but not values, and never 
 envbro run <project_name>/<environment> -- <command>
 ```
 
-The command gets all keys of the secret as environment variables, but not `ENVBRO_PASSPHRASE`. envbro exits with the command's exit code, or 128 + N if signal N ended it.
+The command gets all keys of the secret as environment variables, but not `ENVBRO_PASSPHRASE`. envbro exits with the command's exit code, or 128 + N if signal N ended it. If the command can't be started, that is 127 if it wasn't found and 126 otherwise.
 
-Values are shown as `***` in the command's output. This catches accidents. It doesn't stop a command that wants to give a value away, and it can't recognize:
+Values are shown as `***` in the command's output, also with the quotes that `printenv` adds at a terminal. This catches accidents. It doesn't stop a command that wants to give a value away, and it can't recognize:
 
 * a value in another form, such as Base64 or JSON escapes, or with line wrapping or colors inside,
 * a part of a value, except whole lines of a value with several lines,
 * values of 1 to 3 characters, and lines that short, unless the value stands alone as in `PORT=80`,
+* the start of a value at a terminal, if the output pauses in the middle of it. Then up to 3 characters appear, but at most a quarter of the value,
 * what the command writes to files or sends over the network.
 
 Other text that is the same as a value is masked too.
 
 At a terminal, the command gets a terminal of its own, so colors and interactive commands work. If its output or its input is redirected, it gets pipes, and stdout and stderr stay separate. `run` doesn't work on Windows yet.
+
+With pipes, envbro waits until processes that the command left in the background have closed them too, as `| cat` would. A signal such as Ctrl-C ends that. With a terminal of its own, a command can't be suspended with Ctrl-Z. If it stops itself, envbro stops too, and `fg` continues both.
 
 ### Add a Key
 
@@ -75,7 +78,7 @@ A key can't be added without a description. These options are optional:
 * `--access`: what it can do.
 * `--applies-to`: the environment, repo or host it works for.
 * `--expires`: the last day on which it works, as `YYYY-MM-DD`.
-* `--tag`: another word to find it by. You can give several.
+* `--tag`: another word to find it by. You can give several. They replace all tags the key had.
 
 If the key is there already, envbro asks before it replaces the value. Without a terminal that needs `--force`. Metadata that you don't give stays as it is.
 
@@ -95,7 +98,7 @@ Add a new environment to a project from a local file:
 envbro register <project_name> <environment> --path=<file_path> [--describe KEY=TEXT]...
 ```
 
-Replace `<project_name>`, `<environment>` and `<file_path>` with your actual values. The first environment you register creates the vault.
+Replace `<project_name>`, `<environment>` and `<file_path>` with your actual values. The first environment you register or key you add creates the vault.
 
 envbro asks what each new key in the file is for. Without a terminal, give a `--describe KEY=TEXT` for each of them. Nothing is stored if one is missing. Keys that the environment already has keep their description.
 
@@ -145,7 +148,7 @@ Project and environment names have 1 to 64 characters: ASCII letters, digits, `.
 
 ### Passphrase
 
-One passphrase opens the whole vault: the one you give when you register the first environment. envbro rejects any other, so a typo can't add an environment that your usual passphrase won't open.
+One passphrase opens the whole vault: the one you give when you register the first environment or add the first key. envbro rejects any other, so a typo can't add an environment that your usual passphrase won't open.
 
 The vault has a random key that encrypts every environment, and the passphrase protects that key. If you forget the passphrase, the vault can't be opened.
 
@@ -159,7 +162,9 @@ To move a vault to another machine, copy the whole folder.
 
 ### Vaults From Older Versions
 
-Vaults whose names weren't encrypted yet are upgraded the first time you unlock them. Older versions of envbro can't open them after that.
+Vaults whose names weren't encrypted yet are upgraded the first time you unlock them. Older versions of envbro can't open them after that. If a file in the vault can't be read at that moment, envbro leaves the vault as it is, and only commands that read it work until the file can be read again.
+
+In those vaults an environment could be any text. `find` and `describe` tell you if they can't read the keys of one because it has a line that isn't `KEY=value`. To fix it, write the file with `envbro set`, correct it and register it again.
 
 Older versions of envbro kept the vault in an [Iroh](https://iroh.computer) database (`iroh-data`), which this version can't open. envbro tells you when it finds one. Register your env files again to start a new vault in the same folder. envbro leaves the old files (`iroh-data` and `manifest.json`) as they are, so you can delete them once you don't need them.
 

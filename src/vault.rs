@@ -1,8 +1,8 @@
 //! The vault: a folder of encrypted files that several processes can use at once.
 //!
 //! ```text
-//! vault.json      the sealed vault key and the encrypted index: which file holds which entry, and
-//!                 what is known about its keys
+//! vault.json      the sealed vault key, once for each passphrase that opens it, and the encrypted
+//!                 index: which file holds which entry, and what is known about its keys
 //! entries/<id>    one encrypted env file each, never changed once written
 //! lock            locked for the moment it takes to read or write an entry
 //! ```
@@ -13,14 +13,15 @@
 //! from an interrupted write.
 //!
 //! In version 1 the index had only names, which weren't encrypted. Unlocking such a vault upgrades
-//! it.
+//! it. Nothing proves that those names are genuine, so a vault can't go back to version 1: its key
+//! is sealed in another way since.
 
 use crate::env_file::{self, Variable};
 use crate::escape::escape;
 use crate::info::{InfoChange, KeyInfo};
 use crate::name::Key;
 use crate::security::{random_bytes, SealedKey, VaultKey};
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Error, Result};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -40,11 +41,13 @@ const INDEX_CONTEXT: &[u8] = b"envbro index";
 /// What `set` writes when the entry didn't come from a file.
 const DEFAULT_FILENAME: &str = ".env";
 
-/// The content of `vault.json`.
+/// The content of `vault.json`. Saving would drop anything that this envbro doesn't know, here and
+/// in the index, so it refuses a vault that has such a thing.
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct VaultFile {
     version: u32,
-    key: SealedKey,
+    keys: Vec<SealedKey>,
     #[serde(with = "hex")]
     index: Vec<u8>,
 }
@@ -53,35 +56,47 @@ struct VaultFile {
 #[derive(Deserialize)]
 struct VaultFileV1 {
     key: SealedKey,
-    #[serde(flatten)]
-    index: Index,
+    projects: BTreeMap<String, BTreeMap<String, EntryRefV1>>,
+}
+
+/// Has no keys. If there seem to be some, somebody without the passphrase wrote them.
+#[derive(Deserialize)]
+struct EntryRefV1 {
+    filename: String,
+    id: String,
 }
 
 /// What `vault.json` gives without the passphrase.
-struct LockedVault {
-    key: SealedKey,
-    index: LockedIndex,
-}
-
-enum LockedIndex {
-    Encrypted(Vec<u8>),
-    /// From version 1.
-    Plain(Index),
+enum LockedVault {
+    Current(VaultFile),
+    V1(VaultFileV1),
 }
 
 #[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Index {
     // Project -> Env -> EntryRef
     projects: BTreeMap<String, BTreeMap<String, EntryRef>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EntryRef {
     filename: String,
     /// Name of the file in `entries`.
     id: String,
-    #[serde(default)]
+    /// Empty as well if the entry isn't an env file or was damaged when the vault was upgraded.
     keys: Keys,
+}
+
+/// `vault.json` with the vault key.
+struct OpenedIndex {
+    index: Index,
+    /// To save with it. Another process may have changed them since this one unlocked the vault.
+    sealed_keys: Vec<SealedKey>,
+    /// Why some keys of a version 1 vault aren't known yet, though they may be later. Saving the
+    /// index would lose them.
+    incomplete: Option<Error>,
 }
 
 /// The keys of an entry. Those from a version 1 vault have no info until somebody adds it.
@@ -96,6 +111,11 @@ pub struct EnvFile {
 impl EnvFile {
     pub fn text(&self) -> Result<&str> {
         std::str::from_utf8(&self.content).context("The env file is not valid UTF-8")
+    }
+
+    /// Fails if it has lines that aren't `KEY=value`.
+    pub fn variables(&self) -> Result<Vec<Variable>> {
+        env_file::parse(self.text()?)
     }
 }
 
@@ -138,8 +158,10 @@ pub struct Vault {
 pub struct UnlockedVault {
     vault: Vault,
     key: VaultKey,
-    /// What `key` came from, to notice when the vault is no longer the same.
-    sealed_key: SealedKey,
+    /// As `vault.json` had them, or as it will have them after the upgrade.
+    sealed_keys: Vec<SealedKey>,
+    /// What `key` came from if the vault had version 1.
+    v1_key: Option<SealedKey>,
 }
 
 impl Vault {
@@ -174,13 +196,22 @@ impl Vault {
     }
 
     pub fn unlock(&self, passphrase: &SecretString) -> Result<UnlockedVault> {
-        let LockedVault { key, index } = self.load_existing()?;
+        let (key, sealed_keys, v1_key) = match self.load_existing()? {
+            LockedVault::Current(VaultFile { keys, .. }) => {
+                (SealedKey::open_any(&keys, passphrase)?, keys, None)
+            }
+            LockedVault::V1(VaultFileV1 { key: sealed, .. }) => {
+                let (key, upgraded) = sealed.upgrade_v1(passphrase)?;
+                (key, vec![upgraded], Some(sealed))
+            }
+        };
         let unlocked = UnlockedVault {
             vault: self.clone(),
-            key: key.open(passphrase)?,
-            sealed_key: key,
+            key,
+            sealed_keys,
+            v1_key,
         };
-        if matches!(index, LockedIndex::Plain(_)) {
+        if unlocked.v1_key.is_some() {
             // Any change saves the vault in the current version.
             match unlocked.update(|_| Ok(())) {
                 Ok(()) => info!(
@@ -205,8 +236,9 @@ impl Vault {
         let key = VaultKey::generate();
         let new = UnlockedVault {
             vault: self.clone(),
-            sealed_key: SealedKey::seal(&key, passphrase)?,
+            sealed_keys: vec![SealedKey::seal(&key, passphrase)?],
             key,
+            v1_key: None,
         };
         create_private_dir(&self.root)?;
         let lock = self.lock_exclusive()?;
@@ -215,7 +247,7 @@ impl Vault {
             drop(lock);
             return self.unlock(passphrase);
         }
-        new.save(&Index::default())?;
+        new.save(&Index::default(), new.sealed_keys.clone())?;
         info!("Created a new vault in {}", self.root.display());
         Ok(new)
     }
@@ -248,24 +280,21 @@ impl Vault {
             }
         };
 
-        let unreadable = || format!("{} is damaged", path.display());
-        let Version { version } = serde_json::from_slice(&bytes).with_context(unreadable)?;
+        let unreadable = |e: serde_json::Error| {
+            // It may quote what somebody without the passphrase has written.
+            anyhow!("{}", escape(&e.to_string())).context(format!("{} is damaged", path.display()))
+        };
+        let Version { version } = serde_json::from_slice(&bytes).map_err(unreadable)?;
         let locked = match version {
-            FORMAT_VERSION => serde_json::from_slice(&bytes).map(|file: VaultFile| LockedVault {
-                key: file.key,
-                index: LockedIndex::Encrypted(file.index),
-            }),
-            1 => serde_json::from_slice(&bytes).map(|file: VaultFileV1| LockedVault {
-                key: file.key,
-                index: LockedIndex::Plain(file.index),
-            }),
+            FORMAT_VERSION => serde_json::from_slice(&bytes).map(LockedVault::Current),
+            1 => serde_json::from_slice(&bytes).map(LockedVault::V1),
             _ => bail!(
                 "{} has format version {version}, but this envbro only knows versions up to \
                  {FORMAT_VERSION}. Try a newer envbro",
                 path.display()
             ),
         };
-        locked.map(Some).with_context(unreadable)
+        locked.map(Some).map_err(unreadable)
     }
 
     fn load_existing(&self) -> Result<LockedVault> {
@@ -374,7 +403,7 @@ impl UnlockedVault {
     /// Projects, their environments, and the keys in those. Reads no values.
     pub fn list(&self) -> Result<BTreeMap<String, BTreeMap<String, Keys>>> {
         let _lock = self.vault.lock_shared()?;
-        let projects = self.load_index()?.projects.into_iter();
+        let projects = self.load_index()?.index.projects.into_iter();
         Ok(projects
             .map(|(project, envs)| {
                 let envs = envs.into_iter().map(|(env, entry)| (env, entry.keys));
@@ -386,7 +415,7 @@ impl UnlockedVault {
     pub fn get(&self, project: &str, env: &str) -> Result<Option<StoredEntry>> {
         // So that a writer can't remove the entry between the two reads.
         let _lock = self.vault.lock_shared()?;
-        let index = self.load_index()?;
+        let index = self.load_index()?.index;
         let Some(entry) = index.get(project, env) else {
             return Ok(None);
         };
@@ -399,7 +428,7 @@ impl UnlockedVault {
     /// What is known about the keys of an entry, even if its values are lost.
     pub fn keys(&self, project: &str, env: &str) -> Result<Option<Keys>> {
         let _lock = self.vault.lock_shared()?;
-        let index = self.load_index()?;
+        let index = self.load_index()?.index;
         Ok(index.get(project, env).map(|entry| entry.keys.clone()))
     }
 
@@ -481,8 +510,15 @@ impl UnlockedVault {
     /// Runs `change` on the index with other processes locked out, then removes leftovers.
     fn update(&self, change: impl FnOnce(&mut Index) -> Result<()>) -> Result<()> {
         let _lock = self.vault.lock_exclusive()?;
-        let mut index = self.load_index()?;
-        let result = change(&mut index).and_then(|()| self.save(&index));
+        let OpenedIndex {
+            mut index,
+            sealed_keys,
+            incomplete,
+        } = self.load_index()?;
+        if let Some(e) = incomplete {
+            return Err(e);
+        }
+        let result = change(&mut index).and_then(|()| self.save(&index, sealed_keys));
         // Also after a failure, which may be about a full disk.
         if let Err(e) = self.remove_leftovers() {
             warn!("Failed to clean up the vault: {e:#}");
@@ -493,62 +529,78 @@ impl UnlockedVault {
     /// Needs the exclusive lock.
     fn remove_leftovers(&self) -> Result<()> {
         // Read again, because a failed save may or may not have replaced it.
-        let index = self.load_index()?;
+        let index = self.load_index()?.index;
         let used = index.entries().map(|entry| entry.id.as_str()).collect();
         self.vault.remove_leftovers(&used)
     }
 
     /// Needs a lock.
-    fn load_index(&self) -> Result<Index> {
-        let LockedVault { key, index } = self.vault.load_existing()?;
-        // An entry encrypted with the key of another vault could never be opened.
-        if key != self.sealed_key {
-            bail!("The vault was replaced since it was unlocked, so nothing was done. Try again");
-        }
+    fn load_index(&self) -> Result<OpenedIndex> {
+        let replaced =
+            "The vault was replaced since it was unlocked, so nothing was done. Try again";
         let damaged = || format!("{} is damaged", self.vault.root.join(VAULT_FILE).display());
-        let (mut index, upgrade) = match index {
-            LockedIndex::Plain(index) => (index, true),
-            LockedIndex::Encrypted(index) => {
-                let json = self.key.decrypt(&index, INDEX_CONTEXT);
-                let index = serde_json::from_slice(&json.with_context(damaged)?);
-                (index.with_context(damaged)?, false)
-            }
-        };
-        // They become file names.
-        if !index.entries().all(|entry| is_entry_id(&entry.id)) {
-            bail!(damaged());
-        }
-        if upgrade {
-            self.add_keys(&mut index);
-        }
-        Ok(index)
-    }
-
-    /// Finds out which keys the entries of a version 1 vault have.
-    fn add_keys(&self, index: &mut Index) {
-        for (project, envs) in &mut index.projects {
-            for (env, entry) in envs {
-                let file = self.read_entry(project, env, entry);
-                match file.and_then(|file| env_file::parse(file.text()?)) {
-                    Ok(variables) => {
-                        entry.keys = variables.into_iter().map(|v| (v.key, None)).collect();
-                    }
-                    // The entry itself still works as before, as far as it did.
-                    Err(e) => warn!(
-                        "`envbro find` won't know the keys of {}/{}: {e:#}",
-                        escape(project),
-                        escape(env)
-                    ),
+        Ok(match self.vault.load_existing()? {
+            LockedVault::Current(VaultFile { keys, index, .. }) => {
+                let json = match self.key.decrypt(&index, INDEX_CONTEXT) {
+                    Err(e) if keys == self.sealed_keys => Err(e).with_context(damaged)?,
+                    // An entry encrypted with the key of another vault could never be opened.
+                    decrypted => decrypted.context(replaced)?,
+                };
+                OpenedIndex {
+                    index: serde_json::from_slice(&json).with_context(damaged)?,
+                    sealed_keys: keys,
+                    incomplete: None,
                 }
             }
+            LockedVault::V1(file) if Some(&file.key) == self.v1_key.as_ref() => {
+                let mut entries = file.projects.values().flat_map(|envs| envs.values());
+                // They become file names.
+                if !entries.all(|entry| is_entry_id(&entry.id)) {
+                    bail!(damaged());
+                }
+                self.convert_v1(file)
+            }
+            LockedVault::V1(_) => bail!(replaced),
+        })
+    }
+
+    /// Finds out which keys the entries have. The names may be made up, but then the entries don't
+    /// open.
+    fn convert_v1(&self, file: VaultFileV1) -> OpenedIndex {
+        let mut index = Index::default();
+        let mut incomplete = None;
+        for (project, envs) in file.projects {
+            for (env, EntryRefV1 { filename, id }) in envs {
+                let mut entry = EntryRef {
+                    filename,
+                    id,
+                    keys: Keys::new(),
+                };
+                match self.read_entry(&project, &env, &entry) {
+                    Ok(file) => {
+                        // Not every entry is an env file. It still works as before.
+                        let variables = file.variables().unwrap_or_default();
+                        entry.keys = variables.into_iter().map(|v| (v.key, None)).collect();
+                    }
+                    Err(e) if e.is::<LostEntry>() => {}
+                    Err(e) => incomplete = Some(e),
+                }
+                let envs = index.projects.entry(project.clone()).or_default();
+                envs.insert(env, entry);
+            }
+        }
+        OpenedIndex {
+            index,
+            sealed_keys: self.sealed_keys.clone(),
+            incomplete,
         }
     }
 
     /// Needs the exclusive lock.
-    fn save(&self, index: &Index) -> Result<()> {
+    fn save(&self, index: &Index, sealed_keys: Vec<SealedKey>) -> Result<()> {
         self.vault.save(&VaultFile {
             version: FORMAT_VERSION,
-            key: self.sealed_key.clone(),
+            keys: sealed_keys,
             index: self
                 .key
                 .encrypt(&serde_json::to_vec(index)?, INDEX_CONTEXT)?,
@@ -588,7 +640,7 @@ impl UnlockedVault {
     ) -> Result<()> {
         let old = index.get(project, env).map(|entry| &entry.keys);
         let mut keys = Keys::new();
-        for Variable { key, .. } in env_file::parse(file.text()?)? {
+        for Variable { key, .. } in file.variables()? {
             let old = old.and_then(|keys| keys.get(&key));
             let info = match (changes.get(&key), old) {
                 (None, Some(info)) => info.clone(),
@@ -626,8 +678,8 @@ impl UnlockedVault {
 }
 
 /// Ties the encrypted content to its names: an entry whose file was swapped with another one no
-/// longer opens, nor do names that somebody changed in a version 1 vault. An older file of the same entry still does, because nothing
-/// in the folder can prove which one is the latest.
+/// longer opens, nor do names that somebody changed in a version 1 vault. An older file of the same
+/// entry still does, because nothing in the folder can prove which one is the latest.
 fn entry_context(project: &str, env: &str, filename: &str) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&(
         "envbro entry",
