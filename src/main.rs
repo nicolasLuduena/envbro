@@ -455,7 +455,7 @@ fn open_if_exists(vault: &Vault, purpose: Purpose) -> Result<Option<OpenVault>> 
 fn create(vault: &Vault, typed: &mut Option<SecretString>) -> Result<OpenVault> {
     let passphrase = read_passphrase(true)?;
     let vault = vault.unlock_or_create(&passphrase)?;
-    *typed = Some(passphrase).filter(|_| !has_passphrase());
+    *typed = (!has_passphrase()).then_some(passphrase);
     Ok(OpenVault::Here(vault.into()))
 }
 

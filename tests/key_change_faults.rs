@@ -29,11 +29,14 @@ const ENTRIES: [Entry; 2] = [
     ("web", "prod", "TOKEN=canary-prod\n"),
 ];
 
-const FILE_OPERATIONS: [c_long; 17] = [
+/// With those that only musl uses.
+const FILE_OPERATIONS: [c_long; 19] = [
     libc::SYS_open,
     libc::SYS_openat,
     libc::SYS_read,
     libc::SYS_write,
+    libc::SYS_stat,
+    libc::SYS_lstat,
     libc::SYS_statx,
     libc::SYS_fstat,
     libc::SYS_newfstatat,
@@ -56,7 +59,13 @@ enum Fault {
     Error(i32),
 }
 
-fn ptrace(request: libc::c_uint, pid: pid_t, data: usize) {
+/// glibc and musl don't agree about it.
+#[cfg(target_env = "musl")]
+type Request = libc::c_int;
+#[cfg(not(target_env = "musl"))]
+type Request = libc::c_uint;
+
+fn ptrace(request: Request, pid: pid_t, data: usize) {
     // SAFETY: `data` is a number or points to registers, as the request needs it.
     let done = unsafe { libc::ptrace(request, pid, null_mut::<u8>(), data) };
     assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
@@ -99,11 +108,14 @@ fn is_file_operation(registers: &user_regs_struct) -> bool {
 
 /// Whether it may change what is on the disk.
 fn is_change(registers: &user_regs_struct) -> bool {
-    let creates = registers.rdx & libc::O_CREAT as u64 != 0;
+    let creates = |flags: u64| flags & libc::O_CREAT as u64 != 0;
     match registers.orig_rax as c_long {
-        libc::SYS_openat => creates,
+        libc::SYS_open => creates(registers.rsi),
+        libc::SYS_openat => creates(registers.rdx),
         call => ![
             libc::SYS_read,
+            libc::SYS_stat,
+            libc::SYS_lstat,
             libc::SYS_statx,
             libc::SYS_fstat,
             libc::SYS_newfstatat,
