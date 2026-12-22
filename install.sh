@@ -45,13 +45,15 @@ detect_target() {
 # download <url> <file>
 download() {
     case "$1" in
+        [Hh][Tt][Tt][Pp]:*) ;;
         # Never follow a redirect to plain HTTP.
-        https:*) set -- "$@" --proto-redir '=https' ;;
+        *) set -- "$@" --proto-redir '=https' ;;
     esac
     url=$1
     file=$2
     shift 2
-    curl -fsSL --retry 3 "$@" -o "$file" "$url" || fail "could not download $url"
+    curl -fsSL --retry 3 "$@" -o "$file" "$url" ||
+        fail "could not download $url. With Rust installed, you can build envbro instead: cargo install envbro"
 }
 
 # Prints the SHA-256 of a file.
@@ -73,6 +75,11 @@ verify() {
     [ -n "$actual" ] || fail "could not verify $2, nothing was installed"
     [ "$actual" = "$expected" ] ||
         fail "$2 does not match its checksum, nothing was installed (expected $expected, got $actual)"
+}
+
+# Prints a directory's path without symlinks.
+real_dir() {
+    (CDPATH='' cd -- "$1" && pwd -P)
 }
 
 cleanup() {
@@ -124,7 +131,12 @@ main() {
 
     say "Installed $version to $dir/envbro"
     case ":${PATH:-}:" in
-        *":$dir:"* | *":$dir/:"*) ;;
+        *":$dir:"* | *":$dir/:"*)
+            found=$(command -v envbro) || found=$dir/envbro
+            if [ "$(real_dir "${found%/*}/")" != "$(real_dir "$dir")" ]; then
+                say "But \`envbro\` still runs $found, which comes first in your PATH. Remove it to use the new one."
+            fi
+            ;;
         *) say "$dir is not in your PATH. Add it in your shell's startup file: export PATH=\"$dir:\$PATH\"" ;;
     esac
 }
