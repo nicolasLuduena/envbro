@@ -209,12 +209,13 @@ fn printable(text: &str) -> String {
 
 /// Checks `file` against the line for `asset` in the checksum file `sums`.
 fn verify(file: &Path, asset: &str, sums: &Path) -> Result<()> {
+    let cannot_read = "could not read the checksum file";
     // Before 8.4, curl only applies its limit to a size that the server declares.
     ensure!(
-        fs::metadata(sums)?.len() <= MAX_SUMS_BYTES,
+        fs::metadata(sums).context(cannot_read)?.len() <= MAX_SUMS_BYTES,
         "{SUMS} is too large, nothing was changed"
     );
-    let sums = fs::read_to_string(sums).context("could not read the checksum file")?;
+    let sums = fs::read_to_string(sums).context(cannot_read)?;
     let mut hashes = sums
         .lines()
         .filter_map(|line| line.split_once("  "))
@@ -227,7 +228,9 @@ fn verify(file: &Path, asset: &str, sums: &Path) -> Result<()> {
         _ => bail!("the release has no valid checksum for {asset}, nothing was changed"),
     };
     let mut hasher = Sha256::new();
-    io::copy(&mut File::open(file)?, &mut hasher)?;
+    File::open(file)
+        .and_then(|mut file| io::copy(&mut file, &mut hasher))
+        .with_context(|| format!("could not read the downloaded {asset}"))?;
     let actual = format!("{:x}", hasher.finalize());
     ensure!(
         actual == expected,

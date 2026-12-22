@@ -180,6 +180,7 @@ fn https_downloads_do_not_follow_redirects_to_http() {
         let calls = sandbox.curl_calls();
         assert_eq!(calls.len(), 3, "{calls:?}");
         for call in calls {
+            assert!(call.contains(&format!("--url {url}/")), "{call}");
             assert_eq!(call.contains("--proto-redir =https"), https_only, "{call}");
         }
     }
@@ -296,6 +297,21 @@ fn a_huge_checksum_file_is_refused() {
         .update_with_fake_curl(&[])
         .failure()
         .stderr(predicate::str::contains("SHA256SUMS is too large"));
+}
+
+/// Such as an empty file on curl 7.29, or any file with `output` in ~/.curlrc.
+#[test]
+fn names_the_file_that_curl_did_not_write() {
+    for (file, error) in [
+        ("SHA256SUMS", "could not read the checksum file"),
+        ("envbro-*", "could not read the downloaded envbro-"),
+    ] {
+        let hook = format!("case \"$url\" in */{file}) output=/dev/null ;; esac");
+        Sandbox::new()
+            .update_with_fake_curl(&[("HOOK", &hook)])
+            .failure()
+            .stderr(predicate::str::contains(error));
+    }
 }
 
 /// Old versions of curl pass on what the server sent as it is.
