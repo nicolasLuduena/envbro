@@ -1,6 +1,7 @@
-# Builds envbro for every supported platform and publishes a GitHub release when a version tag is
-# pushed. Pull requests that touch the release build or the installer run everything except the
-# last job. File names are a public contract, see docs/releasing.md.
+# Builds envbro for every supported platform and publishes a GitHub release and a crates.io version
+# when a version tag is pushed. Pull requests that touch the release build or the installer run
+# everything except the two publishing jobs. File names are a public contract, see
+# docs/releasing.md.
 name: Release
 
 on:
@@ -86,6 +87,19 @@ jobs:
           rustup default stable
       - run: cargo test --locked --test install --test install_local --test update --test update_local
 
+  package:
+    name: Build the crate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - run: cargo package --locked
+
   checksums:
     name: Checksums
     needs: build
@@ -137,7 +151,7 @@ jobs:
   publish:
     name: Publish
     if: github.event_name == 'push'
-    needs: [install, test]
+    needs: [install, test, package]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -165,3 +179,33 @@ jobs:
           esac
           gh release create "$GITHUB_REF_NAME" dist/* \
             --verify-tag --generate-notes --prerelease="$prerelease"
+
+  # crates.io trusts this workflow in this environment and gives it a token that lasts minutes, so
+  # none is stored. Don't rename the file or the environment without changing it there too.
+  crates-io:
+    name: Publish to crates.io
+    if: github.event_name == 'push'
+    needs: publish
+    runs-on: ubuntu-24.04
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/envbro
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Get a short-lived token
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      # The package job has built the crate. Building it here would run the build scripts of all
+      # dependencies next to the token.
+      - run: cargo publish --locked --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
