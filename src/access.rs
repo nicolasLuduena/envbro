@@ -67,7 +67,7 @@ pub enum Step<'a> {
 
 /// A vault that is ready to use. See [`UnlockedVault`] for what the methods do.
 pub enum OpenVault {
-    Here(UnlockedVault),
+    Here(Box<UnlockedVault>),
     InBackground(Client),
 }
 

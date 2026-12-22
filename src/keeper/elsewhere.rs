@@ -40,6 +40,10 @@ pub fn lock() -> Result<()> {
     bail!(ONLY_LINUX)
 }
 
+pub fn stop_running() -> Result<bool> {
+    Ok(false)
+}
+
 pub fn run_background() -> Result<()> {
     bail!(ONLY_LINUX)
 }

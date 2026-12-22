@@ -6,6 +6,7 @@ use super::wire::{Access, Peer, Reply, Request, MAX_MESSAGE, PROTOCOL};
 use super::{setup, wire, LOCKED};
 use crate::access::{Purpose, Step};
 use crate::escape::tell;
+use crate::passphrase::explain;
 use crate::vault::Vault;
 use anyhow::{bail, Context, Result};
 use serde::de::DeserializeOwned;
@@ -95,7 +96,6 @@ pub fn unlock(vault: &Vault, reuse_minutes: Option<u8>) -> Result<()> {
         .context("Failed to start the background process")?;
     // If it has ended, there is no answer either.
     let _ = background.stdin.take().map(|stdin| send(stdin, &start));
-    drop(start);
     let answer = background.stdout.take().context("No answer")?;
     let answer = receive::<Reply<Started>>(&mut BufReader::new(answer), MAX_MESSAGE);
     let started = match answer.ok().flatten() {
@@ -103,11 +103,12 @@ pub fn unlock(vault: &Vault, reuse_minutes: Option<u8>) -> Result<()> {
         failed => {
             background.wait()?;
             if let Some(Err(error)) = failed {
-                return Err(error.into());
+                return Err(explain(error.into(), vault, &start.passphrase));
             }
             bail!("The background process ended before the vault was unlocked. Try again");
         }
     };
+    drop(start);
     let is_visible = is_visible(background.id());
     if !matches!(is_visible, Ok(true)) {
         // Something may have locked the vault already.

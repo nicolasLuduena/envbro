@@ -2,10 +2,11 @@ use crate::access::OpenVault;
 use crate::escape::{escape, escape_json, escape_lines, tell, unescape};
 use crate::info::{InfoChange, KeyInfo};
 use crate::name::Key;
+use crate::prompt;
 use crate::vault::{EnvFile, Expect, Keys, LostEntry, StoredEntry};
 use anyhow::{anyhow, bail, Context, Result};
 use console::Style;
-use dialoguer::{theme::ColorfulTheme, Confirm, Input, Password};
+use dialoguer::{theme::ColorfulTheme, Input, Password};
 use jiff::civil::Date;
 use serde::Serialize;
 use similar::{ChangeTag, TextDiff};
@@ -657,11 +658,7 @@ fn can_ask() -> bool {
 }
 
 fn confirm(question: &str) -> Result<bool> {
-    Ok(Confirm::with_theme(&ColorfulTheme::default())
-        .with_prompt(question)
-        // What comes next may be another question.
-        .report(false)
-        .interact()?)
+    prompt::confirm(question, "")
 }
 
 /// Fails if that leaves the key without a description.

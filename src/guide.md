@@ -61,7 +61,7 @@ envbro takes the vault's passphrase from `ENVBRO_PASSPHRASE`, or asks for it at 
 - `ENVBRO_PASSPHRASE is not set`: the passphrase is missing.
 - `Wrong passphrase`: it isn't the one of this vault.
 
-Only the user can fix these, and the same goes for a `Passphrase` prompt and any other error about the vault itself. Stop there, without answering the prompt or repairing the vault, and tell them what envbro said. If the passphrase is missing or wrong, ask them to set `ENVBRO_PASSPHRASE` in the environment you run in. Leave the passphrase to them: don't guess it, search for it, print it or have it pasted into the chat. Don't get the secret from somewhere else either, unless they say so.
+Only the user can fix these, and the same goes for a `Passphrase` prompt and any other error about the vault itself. Stop there, without answering the prompt or repairing the vault, and tell them what envbro said. If the passphrase is missing or wrong, ask them to set `ENVBRO_PASSPHRASE` in the environment you run in. Leave the passphrase to them: don't guess it, search for it, print it or have it pasted into the chat. `envbro passphrase`, `envbro recover` and `envbro recovery-key` are only for the user. Don't get the secret from somewhere else either, unless they say so.
 
 ## Rules
 

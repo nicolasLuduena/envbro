@@ -1,9 +1,10 @@
 //! Like `terminal.rs`, but also for macOS, which has no `setsid` command and no `ioctl` that opens
 //! the other side of a pseudo-terminal.
+#![allow(dead_code)]
 
 use super::support::{Sandbox, BIN, PASS};
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
-use rustix::termios::{tcgetattr, tcgetwinsize, tcsetwinsize, LocalModes};
+use rustix::termios::{tcgetattr, tcgetwinsize, tcsetwinsize, LocalModes, Termios};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -14,6 +15,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const PATIENCE: Duration = Duration::from_secs(60);
+/// How long a program may take to set up the terminal after it has printed its question. Only a
+/// program that changes no settings to read the answer takes all of it.
+const SETUP: Duration = Duration::from_secs(1);
 
 pub struct Terminal {
     pub child: Child,
@@ -30,6 +34,17 @@ pub struct Terminal {
 impl Terminal {
     /// Starts envbro at a new terminal. `change` can point stdout or stderr elsewhere.
     pub fn start(sb: &Sandbox, args: &[&str], change: impl FnOnce(&mut Command)) -> Self {
+        let mut cmd = Command::new(BIN);
+        cmd.args(args);
+        Self::start_command(sb, cmd, change)
+    }
+
+    /// As `start`, for a command that ends up running envbro.
+    pub fn start_command(
+        sb: &Sandbox,
+        mut cmd: Command,
+        change: impl FnOnce(&mut Command),
+    ) -> Self {
         let ours = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
         rustix::io::fcntl_setfd(&ours, rustix::io::FdFlags::CLOEXEC).unwrap();
         grantpt(&ours).unwrap();
@@ -44,20 +59,20 @@ impl Terminal {
 
         let before = settings(&theirs);
 
-        let mut cmd = Command::new(BIN);
-        cmd.args(args)
-            .current_dir(sb.vault())
+        cmd.current_dir(sb.vault())
             .envs(sb.envs(PASS))
             .env("TERM", "xterm-256color")
             .env_remove("RUST_LOG")
             .stdin(theirs.try_clone().unwrap())
             .stdout(theirs.try_clone().unwrap())
             .stderr(theirs.try_clone().unwrap());
+        // Not stdin, which `change` can point elsewhere.
+        let controlling = theirs.try_clone().unwrap();
         // SAFETY: only makes system calls, which are allowed between fork and exec.
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 rustix::process::setsid()?;
-                rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())?;
+                rustix::process::ioctl_tiocsctty(&controlling)?;
                 Ok(())
             });
         }
@@ -105,8 +120,73 @@ impl Terminal {
         self.looked = self.seen.len();
     }
 
+    /// Which of the texts is the first one on the screen since the last call, or `None` if envbro
+    /// ends without any. What comes after it stays to be found.
+    #[track_caller]
+    pub fn wait_for_any(&mut self, texts: &[&str]) -> Option<usize> {
+        let started = Instant::now();
+        let mut ended = false;
+        loop {
+            let new = &self.seen[self.looked..];
+            let first = texts.iter().enumerate().filter_map(|(n, text)| {
+                let at = new.windows(text.len()).position(|w| w == text.as_bytes());
+                Some((at?, n))
+            });
+            if let Some((at, n)) = first.min() {
+                self.looked += at + texts[n].len();
+                return Some(n);
+            }
+            if ended {
+                return None;
+            }
+            let exited = self.child.try_wait().unwrap().is_some();
+            match self.screen.recv_timeout(Duration::from_millis(200)) {
+                Ok(more) => self.seen.extend(more),
+                // Nothing more comes, unless something else holds the terminal open.
+                Err(_) => ended = exited,
+            }
+            assert!(started.elapsed() < PATIENCE, "hung: {:?}", self.seen());
+        }
+    }
+
     pub fn press(&mut self, keys: &str) {
         self.keyboard.write_all(keys.as_bytes()).unwrap();
+    }
+
+    /// Answers a question that has just appeared, once envbro is ready to read: a change of the
+    /// settings may discard what was typed before. Whether the answer is shown is left open.
+    pub fn answer(&mut self, keys: &str) {
+        let started = Instant::now();
+        // On macOS there are no settings any more once envbro has ended.
+        while tcgetattr(self.inside.as_ref().unwrap()).is_ok_and(|s| describe(s) == self.before)
+            && self.child.try_wait().unwrap().is_none()
+            && started.elapsed() < SETUP
+        {
+            thread::sleep(Duration::from_millis(2));
+        }
+        self.press(keys);
+    }
+
+    /// Whether the terminal shows what is typed.
+    pub fn echoes(&self) -> bool {
+        tcgetattr(self.inside.as_ref().unwrap())
+            .map_or(true, |s| s.local_modes.contains(LocalModes::ECHO))
+    }
+
+    /// Answers a question that has just appeared and has to hide the answer.
+    #[track_caller]
+    pub fn enter_hidden(&mut self, line: &str) {
+        let started = Instant::now();
+        while self.echoes() {
+            let exited = self.child.try_wait().unwrap();
+            assert!(
+                exited.is_none() && started.elapsed() < 10 * SETUP,
+                "the answer would be shown, exit {exited:?}: {:?}",
+                self.seen()
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        self.press(&format!("{line}\r"));
     }
 
     /// Such as whether it echoes.
@@ -134,6 +214,13 @@ impl Terminal {
         }
     }
 
+    /// Ends envbro if it is still there, for tests that don't care how it goes on. Returns
+    /// everything it printed.
+    pub fn stop(&mut self) -> String {
+        let _ = self.child.kill();
+        self.exit().1
+    }
+
     /// Returns also everything it printed.
     #[track_caller]
     pub fn exit(&mut self) -> (ExitStatus, String) {
@@ -155,7 +242,10 @@ impl Drop for Terminal {
 }
 
 fn settings(terminal: &File) -> String {
-    let mut settings = tcgetattr(terminal).unwrap();
+    describe(tcgetattr(terminal).unwrap())
+}
+
+fn describe(mut settings: Termios) -> String {
     // Not a setting: macOS notes there that it has to look at the input again.
     settings.local_modes.remove(LocalModes::PENDIN);
     format!("{settings:?}")
