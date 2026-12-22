@@ -14,6 +14,9 @@ use std::process::ExitCode;
 #[command(name = "envbro")]
 #[command(about = "Drugs for your env files insecurities")]
 #[command(version)]
+// `help` is the guide for agents instead.
+#[command(disable_help_subcommand = true)]
+#[command(after_help = "Agents: run `envbro help` first. It explains how to find and use secrets.")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -118,6 +121,14 @@ enum Commands {
         /// Environment name
         env: Name,
     },
+    /// Prints the guide for agents, or the help of a command
+    Help {
+        /// Command to print the help of, instead of the guide
+        command: Option<String>,
+        /// Print the guide as a SKILL.md file, for agents that support skills
+        #[arg(long, conflicts_with = "command")]
+        skill: bool,
+    },
 }
 
 fn parse_description_of_key(text: &str) -> Result<(Key, String)> {
@@ -138,7 +149,20 @@ fn main() -> Result<ExitCode> {
         .log_internal_errors(false)
         .init();
 
-    let cli = parse_args();
+    let cli = parse_args(std::env::args_os()).unwrap_or_else(|e| e.exit());
+
+    // Before anything looks at the vault, which may not exist or be damaged.
+    if let Commands::Help { command, skill } = cli.command {
+        if let Some(command) = command {
+            // Always an error, which is how clap returns the help.
+            if let Err(e) = parse_args(["envbro".into(), command.into(), "--help".into()]) {
+                e.exit();
+            }
+        } else {
+            commands::help(skill)?;
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
 
     let vault = Vault::from_env()?;
     if let Some(notice) = vault.old_vault_notice() {
@@ -255,24 +279,27 @@ fn main() -> Result<ExitCode> {
             },
             || unlock(&vault),
         ),
+        Commands::Help { .. } => unreachable!("handled above"),
     }?;
     Ok(ExitCode::SUCCESS)
 }
 
-/// Exits if the arguments are wrong, which includes names that aren't valid.
-fn parse_args() -> Cli {
-    Cli::try_parse().unwrap_or_else(|e| {
+/// Fails if the arguments are wrong, which includes names that aren't valid. The error is safe to
+/// show at a terminal.
+fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Cli, clap::Error> {
+    let args: Vec<_> = args.into_iter().collect();
+    Cli::try_parse_from(&args).map_err(|e| {
         // clap's errors quote the arguments as they are. At a terminal, escape codes in them would
         // work, so the error to show is the one about the escaped arguments. It also gives away
         // characters that are invisible or look like others. Only a short option such as `-é` is
         // shown as `-\`, because clap reads those one character at a time.
-        let escaped =
-            std::env::args_os().map(|arg| arg.to_string_lossy().escape_default().to_string());
+        let escaped = args
+            .iter()
+            .map(|arg| arg.to_string_lossy().escape_default().to_string());
         Cli::try_parse_from(escaped)
             .err()
             // Escaping can't turn wrong arguments into good ones, but if it did, `e` isn't safe.
             .unwrap_or_else(|| Cli::command().error(e.kind(), "invalid arguments"))
-            .exit()
     })
 }
 

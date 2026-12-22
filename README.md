@@ -9,6 +9,7 @@ Tired of juggling multiple environment files? EnvBro is here to help! This CLI (
 * **Find**: Find the right key by what it is for with `envbro find`.
 * **Run**: Run a command with a secret in its environment, without printing it, using `envbro run`.
 * **Add** and **Describe**: Add single keys and say what they are for, with `envbro add` and `envbro describe`.
+* **Help**: Teach your agents all of this with `envbro help`.
 * **Register**: Add a new environment to a project from a local file using `envbro register`.
 * **Set**: Set the environment for a project by running `envbro set`.
 * **Rm**: Remove an environment from a project with `envbro rm`.
@@ -89,6 +90,25 @@ envbro describe <project_name>/<environment> <KEY> --description "publishing rel
 ```
 
 This takes the same options as `add` and only changes what you give. An empty text removes an optional entry, and so does `--expires never`. Use it for keys from older vaults, which have no description yet.
+
+### Teach Your Agents
+
+```bash
+envbro help
+```
+
+This prints a short guide for agents: how to find a secret, use it in a command and add one, and what to never do with it. It needs neither a vault nor the passphrase. For any agent with a shell, a line such as "Run `envbro help` before you use a secret" in its instructions is enough.
+
+Agents that support skills can also know by themselves when to use envbro. Install the guide as a skill, for example for Claude Code:
+
+```bash
+mkdir -p ~/.claude/skills/envbro
+envbro help --skill > ~/.claude/skills/envbro/SKILL.md
+```
+
+Other agents have another folder for skills. Run this again when you update envbro, so that the skill matches the installed version.
+
+An agent usually has no terminal to type the passphrase at, so it needs `ENVBRO_PASSPHRASE` in its environment. `envbro help <command>` and `--help` print the help of single commands.
 
 ### Register New Environment
 
