@@ -18,6 +18,7 @@ fn test_register_and_list() {
         .arg("register")
         .arg("myproject")
         .arg("prod")
+        .args(["--describe", "FOO=for tests"])
         .arg("--path")
         .arg(src_env.to_str().unwrap())
         .assert()
@@ -28,6 +29,7 @@ fn test_register_and_list() {
     let mut cmd_list = Command::new(env!("CARGO_BIN_EXE_envbro"));
     cmd_list
         .env("ENVBRO_ROOT", root)
+        .env("ENVBRO_PASSPHRASE", "testpass")
         .arg("list")
         .assert()
         .success()
@@ -51,6 +53,7 @@ fn test_set() {
         .arg("register")
         .arg("myproject")
         .arg("dev")
+        .args(["--describe", "SECRET=for tests"])
         .arg("--path")
         .arg(env_src.to_str().unwrap())
         .assert()
@@ -75,37 +78,6 @@ fn test_set() {
 }
 
 #[test]
-fn test_show() {
-    let temp_dir = tempdir().unwrap();
-    let root = temp_dir.path().to_str().unwrap();
-
-    // Setup store with register
-    let env_src = temp_dir.path().join("source.env");
-    fs::write(&env_src, "KEY=VALUE").unwrap();
-
-    Command::new(env!("CARGO_BIN_EXE_envbro"))
-        .env("ENVBRO_ROOT", root)
-        .env("ENVBRO_PASSPHRASE", "testpass")
-        .arg("register")
-        .arg("myproject")
-        .arg("staging")
-        .arg("--path")
-        .arg(env_src.to_str().unwrap())
-        .assert()
-        .success();
-
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_envbro"));
-    cmd.env("ENVBRO_ROOT", root)
-        .env("ENVBRO_PASSPHRASE", "testpass")
-        .arg("show")
-        .arg("myproject")
-        .arg("staging")
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("KEY=VALUE"));
-}
-
-#[test]
 fn test_remove() {
     let temp_dir = tempdir().unwrap();
     let root = temp_dir.path().to_str().unwrap();
@@ -120,21 +92,11 @@ fn test_remove() {
         .arg("register")
         .arg("myproject")
         .arg("test")
+        .args(["--describe", "DELETE_ME=for tests"])
         .arg("--path")
         .arg(env_src.to_str().unwrap())
         .assert()
         .success();
-
-    // Verify it exists via show
-    Command::new(env!("CARGO_BIN_EXE_envbro"))
-        .env("ENVBRO_ROOT", root)
-        .env("ENVBRO_PASSPHRASE", "testpass")
-        .arg("show")
-        .arg("myproject")
-        .arg("test")
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("DELETE_ME=1"));
 
     // Run remove with --force
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_envbro"));
@@ -151,6 +113,7 @@ fn test_remove() {
     // Verify removed via list
     Command::new(env!("CARGO_BIN_EXE_envbro"))
         .env("ENVBRO_ROOT", root)
+        .env("ENVBRO_PASSPHRASE", "testpass")
         .arg("list")
         .assert()
         .success()
@@ -175,7 +138,7 @@ fn test_set_missing_env_fails() {
 }
 
 #[test]
-fn test_show_wrong_passphrase_fails() {
+fn test_wrong_passphrase_fails() {
     let temp_dir = tempdir().unwrap();
     let root = temp_dir.path().to_str().unwrap();
     let env_src = temp_dir.path().join("source.env");
@@ -187,6 +150,7 @@ fn test_show_wrong_passphrase_fails() {
         .arg("register")
         .arg("myproject")
         .arg("staging")
+        .args(["--describe", "KEY=for tests"])
         .arg("--path")
         .arg(env_src.to_str().unwrap())
         .assert()
@@ -195,10 +159,9 @@ fn test_show_wrong_passphrase_fails() {
     Command::new(env!("CARGO_BIN_EXE_envbro"))
         .env("ENVBRO_ROOT", root)
         .env("ENVBRO_PASSPHRASE", "wrongpass")
-        .arg("show")
-        .arg("myproject")
-        .arg("staging")
+        .args(["run", "myproject/staging", "--", "printenv", "KEY"])
         .assert()
         .failure()
-        .stdout(predicate::str::contains("KEY=VALUE").not());
+        .stdout(predicate::str::contains("VALUE").not())
+        .stderr(predicate::str::contains("Wrong passphrase"));
 }
