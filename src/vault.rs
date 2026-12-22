@@ -111,9 +111,10 @@ struct Unread {
 /// The keys of an entry. Those from a version 1 vault have no info until somebody adds it.
 pub type Keys = BTreeMap<Key, Option<KeyInfo>>;
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EnvFile {
     pub filename: String,
+    #[serde(with = "hex")]
     pub content: Vec<u8>,
 }
 
@@ -128,7 +129,7 @@ impl EnvFile {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct StoredEntry {
     /// Changes each time the entry is stored.
     pub id: String,
@@ -136,7 +137,7 @@ pub struct StoredEntry {
 }
 
 /// The error, or its context, when what is stored for an entry is lost for good.
-#[derive(Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LostEntry {
     name: String,
 }
@@ -147,9 +148,21 @@ impl std::fmt::Display for LostEntry {
     }
 }
 
+/// The error when the vault has another key than it had when it was unlocked.
+#[derive(Debug)]
+pub struct Replaced;
+
+impl std::fmt::Display for Replaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The vault was replaced since it was unlocked, so nothing was done. Try again")
+    }
+}
+
+impl std::error::Error for Replaced {}
+
 /// What has to be stored for a change to go ahead. Another process may have changed it since the
 /// user was shown something and asked to confirm.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 pub enum Expect<'a> {
     Anything,
     Nothing,
@@ -185,6 +198,10 @@ impl Vault {
 
     pub fn at(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     pub fn exists(&self) -> Result<bool> {
@@ -436,6 +453,17 @@ impl UnlockedVault {
         }))
     }
 
+    /// Fails if what is stored for an entry can't be read.
+    pub fn check(&self, project: &str, env: &str) -> Result<()> {
+        self.get(project, env).map(|_| ())
+    }
+
+    /// Fails as well if it has lines that aren't `KEY=value`.
+    pub fn check_env_file(&self, project: &str, env: &str) -> Result<()> {
+        let stored = self.get(project, env)?;
+        stored.map_or(Ok(()), |stored| stored.file.variables().map(|_| ()))
+    }
+
     /// What is known about the keys of an entry, even if its values are lost.
     pub fn keys(&self, project: &str, env: &str) -> Result<Option<Keys>> {
         let _lock = self.vault.lock_shared()?;
@@ -561,15 +589,13 @@ impl UnlockedVault {
 
     /// Needs a lock.
     fn load_index(&self) -> Result<OpenedIndex> {
-        let replaced =
-            "The vault was replaced since it was unlocked, so nothing was done. Try again";
         let damaged = || format!("{} is damaged", self.vault.root.join(VAULT_FILE).display());
         Ok(match self.vault.load_existing()? {
             LockedVault::Current(VaultFile { keys, index, .. }) => {
                 let json = match self.key.decrypt(&index, INDEX_CONTEXT) {
                     Err(e) if keys == self.sealed_keys => Err(e).with_context(damaged)?,
                     // An entry encrypted with the key of another vault could never be opened.
-                    decrypted => decrypted.context(replaced)?,
+                    decrypted => decrypted.context(Replaced)?,
                 };
                 let mut index: Index = serde_json::from_slice(&json).with_context(damaged)?;
                 for (project, envs) in &mut index.projects {
@@ -594,7 +620,7 @@ impl UnlockedVault {
                 }
                 self.convert_v1(file)
             }
-            LockedVault::V1(_) => bail!(replaced),
+            LockedVault::V1(_) => bail!(Replaced),
         })
     }
 

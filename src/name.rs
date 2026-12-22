@@ -9,7 +9,7 @@ use std::str::FromStr;
 const MAX_LEN: usize = 64;
 
 /// A valid name of a project or an environment, exactly as the user gave it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Name(String);
 
 impl FromStr for Name {
@@ -41,7 +41,8 @@ impl Deref for Name {
 }
 
 /// `project/env`, which is how `find` shows a secret and `run` takes it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct SecretName {
     pub project: Name,
     pub env: Name,
@@ -61,8 +62,29 @@ impl FromStr for SecretName {
     }
 }
 
+impl fmt::Display for SecretName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.project.0, self.env.0)
+    }
+}
+
+impl TryFrom<String> for SecretName {
+    type Error = Error;
+
+    fn try_from(name: String) -> Result<Self> {
+        name.parse()
+    }
+}
+
+impl From<SecretName> for String {
+    fn from(name: SecretName) -> Self {
+        name.to_string()
+    }
+}
+
 /// The name of a variable in an env file.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct Key(String);
 
 impl FromStr for Key {
@@ -79,6 +101,14 @@ impl FromStr for Key {
             );
         }
         Ok(Self(key.to_owned()))
+    }
+}
+
+impl TryFrom<String> for Key {
+    type Error = Error;
+
+    fn try_from(key: String) -> Result<Self> {
+        key.parse()
     }
 }
 

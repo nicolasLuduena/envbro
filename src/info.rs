@@ -26,7 +26,7 @@ pub struct KeyInfo {
 
 // The parts of a `KeyInfo` to set. The others stay as they are, and a blank text removes one. No doc
 // comment, because clap would show it as the help of the commands that take these options.
-#[derive(Args, Clone, Debug, Default, PartialEq)]
+#[derive(Args, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct InfoChange {
     /// What the key is for, such as "publishing releases"
     #[arg(long, value_name = "TEXT")]
@@ -48,7 +48,7 @@ pub struct InfoChange {
     pub tags: Option<Vec<String>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Expiry {
     Never,
     On(Date),
