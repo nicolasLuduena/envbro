@@ -1,26 +1,36 @@
-# **EnvBro: Your New Best Friend for Environment Files**
+<h1 align="center">envbro</h1>
 
-Tired of juggling multiple environment files? EnvBro is here to help! This CLI (Command-Line Interface) tool helps you manage environments with ease, making it perfect for developers who work on projects with different configuration sets.
-**Warning:** It's in beta. Some features are a work in progress yet.
+<p align="center"><em>Drugs for your env files insecurities</em></p>
 
-**Features**
-------------
+<p align="center">
+  <a href="https://github.com/nicolasLuduena/envbro/releases/latest"><img src="https://img.shields.io/github/v/release/nicolasLuduena/envbro" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
+  <img src="https://img.shields.io/badge/Linux%20%7C%20macOS-lightgrey" alt="Linux and macOS">
+</p>
 
-* **Find**: Find the right key by what it is for with `envbro find`.
-* **Run**: Run a command with a secret in its environment, without printing it, using `envbro run`.
-* **Add** and **Describe**: Add single keys and say what they are for, with `envbro add` and `envbro describe`.
-* **Unlock**: Type the passphrase once and approve each use with your fingerprint, with `envbro unlock` (Linux).
-* **Passphrase** and **Recover**: Change the passphrase, and get back in with a recovery key if you forget it, with `envbro passphrase`, `envbro recovery-key` and `envbro recover`.
-* **Help**: Teach your agents all of this with `envbro help`.
-* **Register**: Add a new environment to a project from a local file using `envbro register`.
-* **Set**: Set the environment for a project by running `envbro set`.
-* **Rm**: Remove an environment from a project with `envbro rm`.
-* **List**: List all environments available for a project or globally using `envbro list`.
-* **Show**: View the contents of a stored environment file.
-* **Update**: Move to the latest release with `envbro update`.
+<p align="center">
+  <a href="#installation">Installation</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#commands">Commands</a> ·
+  <a href="#working-with-agents">Agents</a> ·
+  <a href="#the-vault">The vault</a>
+</p>
 
-**Installation**
----------------
+envbro keeps your env files and API keys in an encrypted vault on your own machine. You look up a key by what it is for and run a command with it, so the value doesn't have to sit in a `.env` file or show up in your terminal. Coding agents can do the same, and on Linux you can make them wait for your fingerprint.
+
+```console
+$ envbro find github push envbro
+github/envbro-release   GITHUB_TOKEN
+  account: nicolasLuduena   access: read/write, envbro repo only
+  for: publishing releases   expires: 2027-03-01   tags: push
+
+$ envbro run github/envbro-release -- gh release list
+```
+
+> [!WARNING]
+> envbro is in beta, and some features are still being worked on.
+
+## Installation
 
 On Linux and macOS (x86_64 and arm64):
 
@@ -40,12 +50,53 @@ On any other platform, or to build it yourself, use Cargo:
 cargo install envbro
 ```
 
-**Usage**
----------
+## Quick start
+
+Store a key. envbro asks for its value, and the first time also for a passphrase for your new vault:
+
+```bash
+envbro add github/triage GITHUB_TOKEN --description "reading and labeling issues"
+```
+
+Find it again later, and run something with it:
+
+```bash
+envbro find issues
+envbro run github/triage -- gh issue list
+```
+
+Already have an env file? Store all of it at once:
+
+```bash
+envbro register myproject dev --path=.env
+```
+
+If you work with coding agents, tell them to run `envbro help` before they use a secret. [Working with agents](#working-with-agents) has the rest.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| [`find`](#find-a-key) | Finds a key by what it is for |
+| [`run`](#run-a-command-with-a-secret) | Runs a command with a secret in its environment |
+| [`add`](#add-a-key) | Stores a single key |
+| [`describe`](#describe-a-stored-key) | Changes what is known about a key |
+| [`register`](#register-an-env-file) | Stores a whole env file |
+| [`set`](#write-an-env-file) | Writes a stored env file into the current directory |
+| [`show`](#show-an-environment) | Prints a stored env file |
+| [`list`](#list-environments) | Lists your projects and environments |
+| [`rm`](#remove-an-environment) | Removes an environment |
+| [`help`](#teach-your-agents) | Prints the guide for agents, or the help of a command |
+| [`setup`, `unlock`, `lock`](#approve-with-your-fingerprint) | Let you approve requests with your fingerprint (Linux) |
+| [`passphrase`](#passphrase) | Changes the passphrase |
+| [`recovery-key`, `recover`](#recovery-key) | Get you back in if you forget the passphrase |
+| [`update`](#updating) | Installs the latest release |
+
+## Using secrets
 
 A secret is a project's environment, written `<project>/<environment>`. It has one or more keys, which are the variables of an env file. Each key has a description of what it is for.
 
-### Find a Key
+### Find a key
 
 ```bash
 $ envbro find github push envbro
@@ -54,11 +105,11 @@ github/envbro-release   GITHUB_TOKEN
   for: publishing releases   expires: 2027-03-01   tags: push
 ```
 
-This searches names, descriptions and other metadata, but not values, and never prints a value. You can quote the words together or not. It prints every key that any of the words applies to, starting with the best match. Without words it prints all keys, and with `--json` it prints them as a JSON array.
+`find` searches names, descriptions and other metadata, but not values, and never prints a value. You can quote the words together or not. You get every key that any of the words applies to, starting with the best match. Without words you get all keys, and `--json` prints them as a JSON array.
 
 `find` and `run` warn on stderr about keys that have expired or expire within 14 days.
 
-### Run a Command With a Secret
+### Run a command with a secret
 
 ```bash
 envbro run <project_name>/<environment> -- <command>
@@ -66,7 +117,10 @@ envbro run <project_name>/<environment> -- <command>
 
 The command gets all keys of the secret as environment variables, but not `ENVBRO_PASSPHRASE`. envbro exits with the command's exit code, or 128 + N if signal N ended it. If the command can't be started, that is 127 if it wasn't found and 126 otherwise.
 
-Values are shown as `***` in the command's output, also with the quotes that `printenv` adds at a terminal. This catches accidents. It doesn't stop a command that wants to give a value away, and it can't recognize:
+Values are shown as `***` in the command's output, also with the quotes that `printenv` adds at a terminal. This catches accidents. It doesn't stop a command that wants to give a value away.
+
+<details>
+<summary>What masking can't recognize</summary>
 
 * a value in another form, such as Base64 or JSON escapes, or with line wrapping or colors inside,
 * a part of a value, except whole lines of a value with several lines,
@@ -76,11 +130,18 @@ Values are shown as `***` in the command's output, also with the quotes that `pr
 
 Other text that is the same as a value is masked too. If a value has quotes or control characters, so is text that is the same as a piece of 8 or more characters between them.
 
+</details>
+
+<details>
+<summary>Terminals, pipes and signals</summary>
+
 At a terminal, the command gets a terminal of its own, so colors and interactive commands work. If its output or its input is redirected, it gets pipes, and stdout and stderr stay separate. `run` doesn't work on Windows yet.
 
 With pipes, envbro waits until processes that the command left in the background have closed them too, as `| cat` would. A signal such as Ctrl-C ends that. If the signal also ended the command, those processes have 3 seconds to finish. If they take longer, or if nobody reads the last output for another second, the rest is lost and envbro exits with 128 + N. With a terminal of its own, a command can't be suspended with Ctrl-Z. If it stops itself, envbro stops too, and `fg` continues both.
 
-### Add a Key
+</details>
+
+### Add a key
 
 ```bash
 envbro add <project_name>/<environment> <KEY> --description "publishing releases" < token.txt
@@ -98,7 +159,7 @@ A key can't be added without a description. These options are optional:
 
 If the key is there already, envbro asks before it replaces the value. Without a terminal that needs `--force`. Metadata that you don't give stays as it is.
 
-### Describe a Stored Key
+### Describe a stored key
 
 ```bash
 envbro describe <project_name>/<environment> <KEY> --description "publishing releases"
@@ -106,7 +167,9 @@ envbro describe <project_name>/<environment> <KEY> --description "publishing rel
 
 This takes the same options as `add` and only changes what you give. An empty text removes an optional entry, and so does `--expires never`. Use it for keys from older vaults, which have no description yet.
 
-### Teach Your Agents
+## Working with agents
+
+### Teach your agents
 
 ```bash
 envbro help
@@ -125,7 +188,7 @@ Other agents have another folder for skills. Run this again when you update envb
 
 An agent usually has no terminal to type the passphrase at, so it needs `ENVBRO_PASSPHRASE` in its environment, or your fingerprint (see below). `envbro help <command>` and `--help` print the help of single commands.
 
-### Approve With Your Fingerprint
+### Approve with your fingerprint
 
 On Linux you can type the passphrase once and then approve what your agents do by touching the fingerprint reader. The agents don't need `ENVBRO_PASSPHRASE` for that.
 
@@ -137,9 +200,9 @@ envbro lock      # when you want the passphrase to be needed again
 
 You need a desktop session with polkit and a polkit agent, which is what shows the prompt. How it asks is up to your system: without a reader, or without a fingerprint of yours, that is usually your login password.
 
-**`envbro setup`** installs one file, a polkit policy for your user in `/usr/share/polkit-1/actions`. It shows you the file and the `sudo` command first, and never runs envbro itself as root. You don't have to repeat it when you update envbro. `envbro setup --undo` removes the file again and locks the vault.
+`envbro setup` installs one file, a polkit policy for your user in `/usr/share/polkit-1/actions`. It shows you the file and the `sudo` command first, and never runs envbro itself as root. You don't have to repeat it when you update envbro. `envbro setup --undo` removes the file again and locks the vault.
 
-**`envbro unlock`** has to run in a terminal that you opened on the desktop, not over SSH or in a `tmux` that was started elsewhere. Otherwise the prompts have nowhere to appear. It starts a background process that keeps the vault's key in its memory. Other envbro commands ask this process, and it asks you. It never gives the key away, only what you have approved:
+`envbro unlock` has to run in a terminal that you opened on the desktop, not over SSH or in a `tmux` that was started elsewhere. Otherwise the prompts have nowhere to appear. It starts a background process that keeps the vault's key in its memory. Other envbro commands ask this process, and it asks you. It never gives the key away, only what you have approved:
 
 | Command | How often it asks |
 | --- | --- |
@@ -147,21 +210,21 @@ You need a desktop session with polkit and a polkit agent, which is what shows t
 | `run` | every time, unless you use `--reuse-approval` |
 | `show`, `set`, `add`, `describe`, `register`, `rm` | every time |
 
-With `envbro unlock --reuse-approval 5`, a touch for `run` lets **any** command use the same secret for the next 5 minutes, not only the one that asked. You can choose 1 to 60 minutes. This is only kept until the vault is locked, and only someone with the passphrase can change it.
+With `envbro unlock --reuse-approval 5`, a touch for `run` lets any command use the same secret for the next 5 minutes, not only the one that asked. You can choose 1 to 60 minutes. This is only kept until the vault is locked, and only someone with the passphrase can change it.
 
 If you decline, or don't answer for a minute, the command fails and gets nothing. Env files over 32 MB only work with `ENVBRO_PASSPHRASE`. If `ENVBRO_PASSPHRASE` is set, commands use that and never ask, so take it out of your agents' environment.
 
-#### What the prompt can and can't tell you
+#### What the prompt tells you
 
 The prompt names the secret first and then the command that asks, for example `envbro: use github/triage, for: gh issue list`. With `--reuse-approval 5` it says `envbro: let any command use github/triage for 5 min, asked by: gh issue list`.
 
-envbro only does what its prompt says, with the secret that it names. **The command is no proof.** It is what the asking program says its command line is, and any program can make that up. It can also be cut off, and it doesn't show what a script does. If a prompt comes when you don't expect one, decline it.
+envbro only does what its prompt says, with the secret that it names. Don't take the command as proof: it is what the asking program says its command line is, and any program can make that up. It can also be cut off, and it doesn't show what a script does. If a prompt comes when you don't expect one, decline it.
 
 After each prompt, envbro waits for a second before it shows the next one, so that your finger doesn't approve something you haven't read. After prompts that you didn't approve it waits up to 3 seconds.
 
 #### When the vault gets locked
 
-The key is gone, and the passphrase is needed again:
+envbro wipes the key and needs the passphrase again:
 
 * when the screen locks, see below,
 * before the machine sleeps or hibernates. envbro makes it wait until the key is gone,
@@ -188,9 +251,16 @@ If the compositor doesn't offer it, `envbro unlock` prints a warning. Then let w
   * make so many requests that your own ones have to wait or fail.
 * Root, and polkit rules that root has set. envbro refuses if polkit approves something without asking you.
 
+<details>
+<summary>How the key is kept in memory</summary>
+
 The key itself is locked in memory, so it doesn't get into the swap. The background process writes no core dumps, and your other processes can't read its memory. If the system doesn't allow this, `envbro unlock` fails. Values and the passphrase are only in its memory for a moment and are wiped after that, but that part of its memory isn't kept out of the swap. The same goes for the key while a vault from an older version is upgraded, which happens once. Internal values of the cipher that are derived from the key aren't all wiped before the process ends.
 
-### Register New Environment
+</details>
+
+## Working with env files
+
+### Register an env file
 
 Add a new environment to a project from a local file:
 
@@ -206,9 +276,7 @@ If other content is stored, envbro shows a diff and asks for confirmation (skip 
 
 The file has a `KEY=value` on each line, with comments, blank lines, `export` and quotes as usual. envbro refuses a file with other lines. If a line may be the end of a Base64 value without quotes, the error gives its number instead of the key. It doesn't replace `$OTHER` in values.
 
-### Set Environment
-
-Set the environment for a project by running:
+### Write an env file
 
 ```bash
 envbro set <project_name> <environment>
@@ -216,25 +284,7 @@ envbro set <project_name> <environment>
 
 This decrypts the stored file and writes it into the current directory under the filename it was registered with. If a different file with that name is already there, it shows a diff and asks for confirmation first (skip with `--force`). Without a terminal it needs `--force`, and never prints values.
 
-### Remove Environment
-
-Remove an environment from a project by running:
-
-```bash
-envbro rm <project_name> <environment>
-```
-
-### List Environments
-
-List all environments available for a project or globally using:
-
-```bash
-envbro list [--project=<project_name>]
-```
-
-### Show Environment
-
-View the contents of an environment file:
+### Show an environment
 
 ```bash
 envbro show <project_name> <environment>
@@ -242,23 +292,31 @@ envbro show <project_name> <environment>
 
 This only works at a terminal, so that scripts and agents don't print secrets by accident. They can use `envbro run`.
 
+### List environments
+
+Without a project, this lists all of them:
+
+```bash
+envbro list [--project=<project_name>]
+```
+
+### Remove an environment
+
+```bash
+envbro rm <project_name> <environment>
+```
+
 ### Names
 
 Project and environment names have 1 to 64 characters: ASCII letters, digits, `.`, `_` and `-`. They can't start with `.` or `-`. envbro rejects any other name. Keys have ASCII letters, digits, `_`, `.` and `-`, and start with a letter or `_`.
 
-### Update
+## The vault
 
-Install the latest release over the `envbro` you are running:
+The vault is a folder of encrypted files, `~/.envbro` by default, and envbro never sends it anywhere. Several `envbro` processes can use it at once.
 
-```bash
-envbro update
-```
+The contents of your env files are encrypted, and so are their names, filenames and what each key is for. That's why every command, `list` included, needs the passphrase or [your approval](#approve-with-your-fingerprint). Without it, the folder only shows how many environments there are and how big their files are. envbro refuses contents that were changed or swapped, but it can't tell if someone who can write to the folder puts back an older version of it, which also opens with the passphrase and the recovery key from then.
 
-It verifies the checksum before replacing anything, so a failed update leaves the current version in place. envbro never looks for updates on its own. Downloads use `curl` with your usual proxy and certificate settings, including those in `~/.curlrc`.
-
-If the vault is unlocked, the background process stays the old version until you run `envbro lock` or `envbro unlock`.
-
-If you installed envbro with Cargo, this only prints the command to use instead: `cargo install envbro --root <directory>`, with the directory it was installed into. That command installs the version on crates.io, even if you had built envbro from a Git repository or a local copy.
+To move a vault to another machine, copy the whole folder.
 
 ### Passphrase
 
@@ -271,24 +329,24 @@ envbro passphrase              # change it
 envbro passphrase --new-key    # if the passphrase or the recovery key has leaked
 ```
 
-**`envbro passphrase`** asks for the current passphrase and then for the new one twice. After that the old one doesn't open the vault any more. The recovery key stays the same.
+`envbro passphrase` asks for the current passphrase and then for the new one twice. After that the old one doesn't open the vault any more. The recovery key stays the same.
 
-That is not enough if somebody else may know the old passphrase. The vault's key is still the same, so whoever has opened the vault or a copy of it before could go on reading it.
+If somebody else may know the old passphrase, use `--new-key` instead. A new passphrase leaves the vault's key as it is, so whoever has opened the vault or a copy of it before could go on reading it.
 
-**`envbro passphrase --new-key`** also replaces the vault's key and encrypts everything again with the new one. The old recovery key stops working, and you get a new one. If only the recovery key has leaked, you can type the same passphrase again. Commands that had the vault open fail and have to be started again. While it runs, the vault needs twice its space on the disk. If an environment can't be read, nothing is changed and the error names it.
+`envbro passphrase --new-key` also replaces the vault's key and encrypts everything again with the new one. The old recovery key stops working, and you get a new one. If only the recovery key has leaked, you can type the same passphrase again. Commands that had the vault open fail and have to be started again. While it runs, the vault needs twice its space on the disk. If an environment can't be read, nothing is changed and the error names it.
 
-It can't do anything about what is already out there:
+`--new-key` can't do anything about what is already out there:
 
 * Copies of the vault from before, such as backups, still open with the old passphrase and the old recovery key.
 * If somebody may have opened the vault or a copy, the secrets in it have leaked. Replace them where they were issued.
 
 If one of these commands is interrupted, the vault opens either as before or completely as after the change. If you can't tell which, try the new passphrase first and then the old one. A copy of all environments that an interrupted `--new-key` leaves behind is removed by the next change of the vault.
 
-This needs a file system that can sync folders, as nearly all local ones can. On any other, copy the vault before `--new-key`: a power loss right after it could lose the environments.
+All of this needs a file system that can sync folders, as nearly all local ones can. On any other, copy the vault before `--new-key`: a power loss right after it could lose the environments.
 
 If the vault was unlocked with `envbro unlock`, a new passphrase locks it.
 
-### Recovery Key
+### Recovery key
 
 The recovery key is a second way to open the vault, for when you forget the passphrase:
 
@@ -297,23 +355,15 @@ envbro recovery-key    # create one, or replace it
 envbro recover         # set a new passphrase with it
 ```
 
-It is a code such as `23456-789CD-FHJKM-NPRTV-WXY23-45678-9YH3N`. envbro offers to create one when you create a vault at a terminal, and `envbro recovery-key` does it later. With `ENVBRO_PASSPHRASE` set, envbro doesn't offer it. It is shown only once. Write it down or put it into a password manager, and not only on this machine. envbro saves it after you have typed its last group. Until then an old one goes on working. Clear the terminal afterwards if others can look at what it has printed.
+It is a code such as `23456-789CD-FHJKM-NPRTV-WXY23-45678-9YH3N`. envbro offers to create one when you create a vault at a terminal, and `envbro recovery-key` does it later. With `ENVBRO_PASSPHRASE` set, envbro doesn't offer it. It is shown only once. Write it down or put it into a password manager, somewhere other than only on this machine. envbro saves it after you have typed its last group. Until then an old one goes on working. Clear the terminal afterwards if others can look at what it has printed.
 
 You can type it in lower case, and with any dashes and spaces or without them. Four of its characters are a checksum, so envbro can tell you if you have mistyped it. It isn't a passphrase: only `envbro recover` takes it.
 
 Whoever has the recovery key and the vault can read all secrets, as with the passphrase. If it has leaked, use `envbro passphrase --new-key`. Replacing it with `envbro recovery-key` is for when you have lost it. It isn't enough after a leak, for the same reason as above.
 
-These commands are for you and not for your agents. They only work at a terminal, where you type the passphrase or the recovery key. They don't use `ENVBRO_PASSPHRASE`, and your fingerprint isn't enough either. **An agent that knows the passphrase can still get around that** by starting them in a terminal of its own, so this doesn't stop one that means harm. An agent that only uses your [approval](#approve-with-your-fingerprint) knows neither.
+These commands are for you, so they only work at a terminal, where you type the passphrase or the recovery key. They don't use `ENVBRO_PASSPHRASE`, and your fingerprint isn't enough either. An agent that knows the passphrase can still get around that by starting them in a terminal of its own. An agent that only uses your [approval](#approve-with-your-fingerprint) knows neither.
 
-### The Vault
-
-The vault is a folder of encrypted files, `~/.envbro` by default, and envbro never sends it anywhere. Several `envbro` processes can use it at once.
-
-Everything about your env files is encrypted: contents, names, filenames and what each key is for. So every command, `list` included, needs the passphrase or [your approval](#approve-with-your-fingerprint). Without it, the folder only shows how many environments there are and how big their files are. envbro refuses contents that were changed or swapped, but it can't tell if someone who can write to the folder puts back an older version of it, which also opens with the passphrase and the recovery key from then.
-
-To move a vault to another machine, copy the whole folder.
-
-### Vaults From Older Versions
+### Vaults from older versions
 
 Vaults whose names weren't encrypted yet are upgraded the first time you unlock them. Older versions of envbro can't open them after that. If a file in the vault can't be read at that moment, envbro leaves the vault as it is, and only commands that read it work until the file can be read again. The error names the files. Delete those that you give up.
 
@@ -323,14 +373,25 @@ In those vaults an environment could be any text. `find` and `describe` tell you
 
 Older versions of envbro kept the vault in an [Iroh](https://iroh.computer) database (`iroh-data`), which this version can't open. envbro tells you when it finds one. Register your env files again to start a new vault in the same folder. envbro leaves the old files (`iroh-data` and `manifest.json`) as they are, so you can delete them once you don't need them.
 
-### Environment Variables
+## Updating
+
+This installs the latest release over the `envbro` you are running:
+
+```bash
+envbro update
+```
+
+It verifies the checksum before replacing anything, so a failed update leaves the current version in place. envbro never looks for updates on its own. Downloads use `curl` with your usual proxy and certificate settings, including those in `~/.curlrc`.
+
+If the vault is unlocked, the background process stays the old version until you run `envbro lock` or `envbro unlock`.
+
+If you installed envbro with Cargo, this only prints the command to use instead: `cargo install envbro --root <directory>`, with the directory it was installed into. That command installs the version on crates.io, even if you had built envbro from a Git repository or a local copy.
+
+## Environment variables
 
 * `ENVBRO_PASSPHRASE`: use this passphrase instead of prompting for one, and instead of asking for your approval. The commands that change the passphrase or the recovery key don't use it. After you change the passphrase, it needs the new one.
 * `ENVBRO_ROOT`: keep the vault in this directory instead of `~/.envbro`.
 
-**Troubleshooting**
------------------
+## Help and license
 
-If you encounter any issues, please refer to the [Issues](https://github.com/nicolasLuduena/envbro/issues) page on GitHub.
-
-That's it! With EnvBro, managing your environment files has never been easier. Give it a try and see how much time you can save!
+If something breaks, look through the [issues](https://github.com/nicolasLuduena/envbro/issues) or open a new one. envbro is available under the [MIT license](LICENSE).
