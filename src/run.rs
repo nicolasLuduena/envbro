@@ -39,6 +39,13 @@ const GRACE: Duration = Duration::from_secs(3);
 /// After the command has ended. More than a terminal can hold, but others may keep writing to it.
 const MAX_READS_AT_END: usize = 64;
 
+/// What `si_code` is for a signal that a process sent. The `libc` crate lacks them for macOS, so
+/// there they are from Apple's `sys/signal.h`.
+#[cfg(target_os = "macos")]
+const SENT_BY_PROCESS: [i32; 2] = [0x10001, 0x10002];
+#[cfg(not(target_os = "macos"))]
+const SENT_BY_PROCESS: [i32; 2] = [libc::SI_USER, libc::SI_QUEUE];
+
 /// Returns the exit code of the command, or 128 + N if signal N ended it, as shells do.
 pub fn run(command: &[OsString], variables: &[(String, String)]) -> Result<u8> {
     let (program, args) = command.split_first().context("No command to run")?;
@@ -326,7 +333,7 @@ impl Session {
             self.ending = Some(signal);
         }
         // A terminal sends the signals of Ctrl-C and Ctrl-\ to the command as well.
-        let from_process = matches!(code, libc::SI_USER | libc::SI_QUEUE);
+        let from_process = SENT_BY_PROCESS.contains(&code);
         if matches!(signal, SIGINT | SIGQUIT) && !self.own_terminal && !from_process {
             return;
         }
