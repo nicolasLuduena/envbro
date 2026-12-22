@@ -205,7 +205,10 @@ fn a_releases_url_without_a_scheme_means_https() {
     let calls = sandbox.curl_calls();
     assert_eq!(calls.len(), 3, "{calls:?}");
     for call in calls {
-        assert!(call.contains("--proto-default https"), "{call}");
+        assert!(
+            call.contains("--url https://example.test/releases/"),
+            "{call}"
+        );
         assert!(call.contains("--proto-redir =https"), "{call}");
     }
 }
@@ -276,6 +279,34 @@ fn assert_checksum_refused(hashes: &[&str]) {
         .failure()
         .stderr(predicate::str::contains("no valid checksum"))
         .stderr(predicate::str::contains("\u{1b}").not());
+}
+
+/// Before 8.4, curl doesn't limit a file whose size the server doesn't declare.
+#[test]
+fn a_huge_checksum_file_is_refused() {
+    let sandbox = Sandbox::new();
+    let sums = sandbox.path("release/SHA256SUMS");
+    let valid = fs::read_to_string(&sums).unwrap();
+    fs::write(&sums, valid + &"\n".repeat(1_000_000)).unwrap();
+    sandbox
+        .update_with_fake_curl(&[])
+        .failure()
+        .stderr(predicate::str::contains("SHA256SUMS is too large"));
+}
+
+/// Old versions of curl pass on what the server sent as it is.
+#[test]
+fn escape_codes_from_the_server_do_not_reach_the_terminal() {
+    for (var, value) in [
+        ("LATEST", "https://example.test/\u{1b}[31mred"),
+        ("HOOK", r"printf '404 \033[31mred' >&2; exit 22"),
+    ] {
+        Sandbox::new()
+            .update_with_fake_curl(&[(var, value)])
+            .failure()
+            .stderr(predicate::str::contains("[31mred"))
+            .stderr(predicate::str::contains("\u{1b}").not());
+    }
 }
 
 /// Such as a login page that wants to send the user back to the release.

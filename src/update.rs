@@ -15,6 +15,8 @@ use sha2::{Digest, Sha256};
 
 const RELEASES_URL: &str = "https://github.com/nicolasLuduena/envbro/releases";
 const SUMS: &str = "SHA256SUMS";
+const MAX_SUMS_BYTES: u64 = 1_000_000;
+const MAX_BINARY_BYTES: u64 = 1_000_000_000;
 
 pub fn run() -> Result<()> {
     let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
@@ -29,10 +31,14 @@ pub fn run() -> Result<()> {
     }
 
     let asset = asset()?;
-    let releases = std::env::var("ENVBRO_RELEASES_URL")
+    let mut releases = std::env::var("ENVBRO_RELEASES_URL")
         .ok()
         .filter(|url| !url.is_empty())
         .unwrap_or_else(|| RELEASES_URL.into());
+    if !releases.contains("://") {
+        // curl would use plain HTTP.
+        releases.insert_str(0, "https://");
+    }
     let releases = releases.trim_end_matches('/');
 
     let latest = latest_version(releases)?;
@@ -53,10 +59,13 @@ pub fn run() -> Result<()> {
     println!("Downloading envbro {latest}");
     let downloads = private_tempdir().context("could not create a temporary directory")?;
     let (sums, download) = (downloads.path().join(SUMS), downloads.path().join(&asset));
-    for (name, file, max_bytes) in [(SUMS, &sums, "1000000"), (&asset, &download, "1000000000")] {
+    for (name, file, max_bytes) in [
+        (SUMS, &sums, MAX_SUMS_BYTES),
+        (&asset, &download, MAX_BINARY_BYTES),
+    ] {
         let url = format!("{releases}/download/v{latest}/{name}");
         curl(&url, |curl| {
-            curl.args(["--max-filesize", max_bytes, "--output"])
+            curl.args(["--max-filesize", &max_bytes.to_string(), "--output"])
                 .arg(file)
         })?;
     }
@@ -72,6 +81,7 @@ fn cargo_command(binary: &Path) -> Result<Option<String>> {
     // `binary` has no symlinks left in it. If a root's `bin` is one, only these other places can
     // still lead to that root.
     let path = std::env::var_os("PATH").unwrap_or_default();
+    // The parent of a bare `bin` would be an empty path, which can't be resolved.
     let bins = std::env::split_paths(&path).filter(|dir| dir.is_absolute());
     let roots = ["CARGO_INSTALL_ROOT", "CARGO_HOME"]
         .into_iter()
@@ -150,15 +160,18 @@ fn latest_version(releases: &str) -> Result<Version> {
     page.rsplit_once("/releases/tag/v")
         .and_then(|(_, version)| Version::parse(version).ok())
         .with_context(|| {
+            let url = printable(&url);
             format!("could not find a released version, {releases}/latest leads to {url}")
         })
 }
 
 /// Requests `url` with the options that `configure` adds, and returns what curl printed.
+///
+/// Only uses options that curl 7.29 has, the version in CentOS 7.
 fn curl(url: &str, configure: impl FnOnce(&mut Command) -> &mut Command) -> Result<String> {
     let mut command = Command::new("curl");
     command
-        .args(["-fsSL", "--globoff", "--proto-default", "https"])
+        .args(["-fsSL", "--globoff"])
         // Give up on a server that stays below 1000 bytes per second for 30 seconds.
         .args(["--connect-timeout", "30"])
         .args(["--speed-limit", "1000", "--speed-time", "30"]);
@@ -173,13 +186,26 @@ fn curl(url: &str, configure: impl FnOnce(&mut Command) -> &mut Command) -> Resu
         .context("could not run curl, which `envbro update` needs to download")?;
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr);
-        bail!("could not download {url}: {}", error.trim());
+        bail!("could not download {url}: {}", printable(error.trim()));
     }
     Ok(String::from_utf8(output.stdout)?)
 }
 
+/// `text` without control characters, for what a server can put in it. Old versions of curl pass
+/// those on, and they could control the terminal.
+fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect()
+}
+
 /// Checks `file` against the line for `asset` in the checksum file `sums`.
 fn verify(file: &Path, asset: &str, sums: &Path) -> Result<()> {
+    // Before 8.4, curl only applies its limit to a size that the server declares.
+    ensure!(
+        fs::metadata(sums)?.len() <= MAX_SUMS_BYTES,
+        "{SUMS} is too large, nothing was changed"
+    );
     let sums = fs::read_to_string(sums).context("could not read the checksum file")?;
     let mut hashes = sums
         .lines()
