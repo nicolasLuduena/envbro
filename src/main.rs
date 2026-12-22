@@ -53,7 +53,8 @@ enum Commands {
     /// Lists environments
     List {
         /// Filter by project
-        #[arg(short, long)]
+        // So that a name like `-web` gets an error about names, not about options.
+        #[arg(short, long, allow_hyphen_values = true)]
         project: Option<Name>,
     },
     /// Shows environment file contents
@@ -150,24 +151,16 @@ fn main() -> Result<()> {
 fn parse_args() -> Cli {
     Cli::try_parse().unwrap_or_else(|e| {
         // clap's errors quote the arguments as they are. At a terminal, escape codes in them would
-        // work, so the error to show is the one about the escaped arguments.
-        let escaped = std::env::args_os().map(|arg| escape(&arg.to_string_lossy()));
+        // work, so the error to show is the one about the escaped arguments. It also gives away
+        // characters that are invisible or look like others.
+        let escaped =
+            std::env::args_os().map(|arg| arg.to_string_lossy().escape_default().to_string());
         Cli::try_parse_from(escaped)
             .err()
             // Escaping can't turn wrong arguments into good ones, but if it did, `e` isn't safe.
             .unwrap_or_else(|| Cli::command().error(e.kind(), "invalid arguments"))
             .exit()
     })
-}
-
-/// Makes characters visible that a terminal would act on or not show.
-fn escape(arg: &str) -> String {
-    arg.chars()
-        .map(|c| match c {
-            '\\' | '\'' | '"' => c.to_string(),
-            _ => c.escape_debug().to_string(),
-        })
-        .collect()
 }
 
 fn unlock(vault: &Vault) -> Result<UnlockedVault> {

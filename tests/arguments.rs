@@ -30,8 +30,37 @@ fn control_characters_are_shown_escaped_in_any_argument() {
     }
 }
 
+/// Otherwise the error would seem to be about a valid name, or about other characters.
 #[test]
-fn other_characters_are_shown_as_typed() {
-    let error = error(&["show", r#"C:\"wéb" app"#, "dev"]);
-    assert!(error.contains(r#"C:\"wéb" app"#), "{error:?}");
+fn an_error_shows_exactly_which_characters_were_typed() {
+    for (project, shown) in [
+        ("we\u{3164}b", r"'we\u{3164}b'"),
+        ("we\u{2800}b", r"'we\u{2800}b'"),
+        // Looks like an ASCII `e`.
+        ("w\u{435}b", r"'w\u{435}b'"),
+        (r"web\u{1b}", r"'web\\u{1b}'"),
+        ("my app", "'my app'"),
+    ] {
+        let error = plain(&error(&["show", project, "dev"]));
+        assert!(error.contains(shown), "{project:?}: {error:?}");
+    }
+}
+
+#[test]
+fn a_project_to_list_may_look_like_an_option() {
+    for args in [
+        &["list", "-p", "-web"][..],
+        &["list", "--project", "-web"],
+        &["list", "--project", "--web"],
+        &["list", "--project", "--help"],
+    ] {
+        let error = plain(&error(args));
+        let quoted = format!("'{}'", args[2]);
+        assert!(error.contains(&quoted), "{args:?}: {error:?}");
+        assert!(error.contains("a name has"), "{args:?}: {error:?}");
+    }
+}
+
+fn plain(error: &str) -> String {
+    console::strip_ansi_codes(error).into_owned()
 }
