@@ -130,8 +130,8 @@ jobs:
             -o /dev/null "$ENVBRO_RELEASES_URL/latest/download/SHA256SUMS"
           cat install.sh | sh
           echo 'SECRET=42' > smoke.env
-          "$ENVBRO_INSTALL_DIR/envbro" register smoke test --path=smoke.env
-          "$ENVBRO_INSTALL_DIR/envbro" show smoke test | grep 'SECRET=42'
+          "$ENVBRO_INSTALL_DIR/envbro" register smoke test --path=smoke.env --describe SECRET='smoke test'
+          "$ENVBRO_INSTALL_DIR/envbro" run smoke/test -- sh -c 'test "$SECRET" = 42'
 
   publish:
     name: Publish
