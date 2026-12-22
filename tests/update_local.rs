@@ -3,7 +3,7 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::PathBuf;
 
 use assert_cmd::assert::Assert;
@@ -16,6 +16,7 @@ const BROKEN: &str = "exit 1\n";
 const BROKEN_SHA256: &str = "0c6868c2c44f053619cef1cc383e1d530743b574ca192ace9168a9ccf46a86e3";
 
 /// Logs its arguments and answers as if the latest release were 9.0.0, made of `$HOME/release`.
+/// `$LATEST` replaces where `releases/latest` leads to, and `$HOOK` runs before each download.
 const CURL: &str = r#"#!/bin/sh
 echo "$*" >> "$HOME/curl.log"
 while [ $# -gt 0 ]; do
@@ -26,8 +27,8 @@ while [ $# -gt 0 ]; do
     shift
 done
 case "$url" in
-    */latest) printf %s "${url%/latest}/tag/v9.0.0" ;;
-    *) cat "$HOME/release/${url##*/}" > "$output" ;;
+    */latest) printf %s "${LATEST:-${url%/latest}/tag/v9.0.0}" ;;
+    *) eval "${HOOK:-}"; cat "$HOME/release/${url##*/}" > "$output" ;;
 esac
 "#;
 
@@ -42,15 +43,10 @@ impl Sandbox {
         let sandbox = Sandbox {
             root: tempdir().unwrap(),
         };
-        for dir in ["bin", "stubs", "release", "tmp"] {
+        for dir in ["stubs", "release", "tmp"] {
             fs::create_dir(sandbox.path(dir)).unwrap();
         }
-        // Copied by a child process, see `write_executable` in install.rs.
-        Command::new("cp")
-            .arg(env!("CARGO_BIN_EXE_envbro"))
-            .arg(sandbox.path("bin/envbro"))
-            .assert()
-            .success();
+        sandbox.copy_envbro_to("bin");
         fs::write(sandbox.path("stubs/curl"), CURL).unwrap();
         fs::set_permissions(
             sandbox.path("stubs/curl"),
@@ -77,9 +73,35 @@ impl Sandbox {
         self.root.path().join(path)
     }
 
+    /// Copies in a child process, see `write_executable` in install.rs.
+    fn copy_envbro_to(&self, dir: &str) {
+        fs::create_dir_all(self.path(dir)).unwrap();
+        Command::new("cp")
+            .arg(env!("CARGO_BIN_EXE_envbro"))
+            .arg(self.path(dir).join("envbro"))
+            .assert()
+            .success();
+    }
+
+    /// Records envbro as installed into `root` by Cargo.
+    fn track_with_cargo(&self, root: &str) {
+        let records = concat!(
+            "[v1]\n\"envbro ",
+            env!("CARGO_PKG_VERSION"),
+            " (registry+https://github.com/rust-lang/crates.io-index)\" = [\"envbro\"]\n"
+        );
+        fs::write(self.path(root).join(".crates.toml"), records).unwrap();
+    }
+
     fn update(&self, path: &str, vars: &[(&str, &str)]) -> Assert {
-        Command::new(self.path("bin/envbro"))
-            .arg("update")
+        self.update_binary("bin/envbro", path, vars)
+    }
+
+    /// Runs with a umask that would let everyone write to new files.
+    fn update_binary(&self, binary: &str, path: &str, vars: &[(&str, &str)]) -> Assert {
+        Command::new("/bin/sh")
+            .args(["-c", "umask 000; exec \"$1\" update", "sh"])
+            .arg(self.path(binary))
             .env_clear()
             .env("PATH", path)
             .env("HOME", self.root.path())
@@ -94,7 +116,7 @@ impl Sandbox {
     }
 
     fn curl_calls(&self) -> Vec<String> {
-        let log = fs::read_to_string(self.path("curl.log")).unwrap();
+        let log = fs::read_to_string(self.path("curl.log")).unwrap_or_default();
         log.lines().map(str::to_string).collect()
     }
 }
@@ -163,4 +185,177 @@ fn says_that_curl_is_missing() {
         .update(sandbox.path("stubs").to_str().unwrap(), &[])
         .failure()
         .stderr(predicate::str::contains("could not run curl"));
+}
+
+/// Without a scheme, curl would use plain HTTP.
+#[test]
+fn a_releases_url_without_a_scheme_means_https() {
+    let sandbox = Sandbox::new();
+    sandbox
+        .update_with_fake_curl(&[("ENVBRO_RELEASES_URL", "example.test/releases")])
+        .failure();
+    let calls = sandbox.curl_calls();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    for call in calls {
+        assert!(call.contains("--proto-default https"), "{call}");
+        assert!(call.contains("--proto-redir =https"), "{call}");
+    }
+}
+
+#[test]
+fn every_request_gives_up_on_a_silent_server() {
+    let sandbox = Sandbox::new();
+    sandbox.update_with_fake_curl(&[]).failure();
+    let calls = sandbox.curl_calls();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    for call in calls {
+        for option in [
+            "--connect-timeout",
+            "--speed-limit",
+            "--speed-time",
+            "--retry-max-time",
+        ] {
+            assert!(call.contains(option), "no {option}: {call}");
+        }
+    }
+}
+
+/// Otherwise another user could swap both the binary and its checksum.
+#[test]
+fn downloads_into_a_directory_nobody_else_can_use() {
+    let sandbox = Sandbox::new();
+    let hook = r#"ls -ld "$(dirname "$output")" >> "$HOME/dirs.log""#;
+    sandbox.update_with_fake_curl(&[("HOOK", hook)]).failure();
+    let dirs = fs::read_to_string(sandbox.path("dirs.log")).unwrap();
+    assert_eq!(dirs.lines().count(), 2, "{dirs}");
+    for dir in dirs.lines() {
+        assert!(dir.starts_with("drwx------"), "{dir}");
+    }
+}
+
+#[test]
+fn an_unwritable_directory_is_noticed_before_downloading() {
+    let sandbox = Sandbox::new();
+    let bin = sandbox.path("bin");
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::write(bin.join("probe"), "").is_ok() {
+        return; // Running as root.
+    }
+    sandbox
+        .update_with_fake_curl(&[])
+        .failure()
+        .stderr(predicate::str::contains(bin.to_str().unwrap()));
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(sandbox.curl_calls().len(), 1, "{:?}", sandbox.curl_calls());
+}
+
+/// Anything but one line with 64 hex digits is a failed check, and never reaches the terminal.
+#[test]
+fn malformed_and_repeated_checksums_are_refused() {
+    for hash in ["\u{1b}[31m0c6868c2", &BROKEN_SHA256[1..], &"g".repeat(64)] {
+        assert_checksum_refused(&[hash]);
+    }
+    assert_checksum_refused(&[BROKEN_SHA256, &"0".repeat(64)]);
+}
+
+fn assert_checksum_refused(hashes: &[&str]) {
+    let sandbox = Sandbox::new();
+    let mut sums = String::new();
+    for hash in hashes {
+        for asset in fs::read_dir(sandbox.path("release")).unwrap() {
+            let asset = asset.unwrap().file_name().into_string().unwrap();
+            sums += &format!("{hash}  {asset}\n");
+        }
+    }
+    fs::write(sandbox.path("release/SHA256SUMS"), sums).unwrap();
+    sandbox
+        .update_with_fake_curl(&[])
+        .failure()
+        .stderr(predicate::str::contains("checksum"))
+        .stderr(predicate::str::contains("\u{1b}").not());
+}
+
+/// Such as a login page that wants to send the user back to the release.
+#[test]
+fn a_version_in_a_query_is_not_a_release() {
+    let sandbox = Sandbox::new();
+    let login = "https://example.test/login?next=/releases/tag/v9.0.0";
+    sandbox
+        .update_with_fake_curl(&[("LATEST", login)])
+        .failure()
+        .stderr(predicate::str::contains(
+            "could not find a released version",
+        ));
+}
+
+#[test]
+fn names_the_binary_that_went_missing_during_the_update() {
+    let sandbox = Sandbox::new();
+    let binary = sandbox.path("bin/envbro");
+    sandbox
+        .update_with_fake_curl(&[("HOOK", r#"rm -f "$HOME/bin/envbro""#)])
+        .failure()
+        .stderr(predicate::str::contains(binary.to_str().unwrap()));
+    assert!(!binary.exists());
+}
+
+/// Such as ~/.cargo/bin kept in a dotfiles repository. The running binary's real path then has no
+/// records next to it.
+#[test]
+fn a_cargo_install_behind_a_symlinked_bin_is_left_to_cargo() {
+    for (root, var) in [
+        (".cargo", None),
+        ("other", Some("CARGO_HOME")),
+        ("other", Some("CARGO_INSTALL_ROOT")),
+    ] {
+        let sandbox = Sandbox::new();
+        sandbox.copy_envbro_to("dotfiles/bin");
+        fs::create_dir(sandbox.path(root)).unwrap();
+        symlink(sandbox.path("dotfiles/bin"), sandbox.path(root).join("bin")).unwrap();
+        sandbox.track_with_cargo(root);
+
+        let value = sandbox.path(root);
+        let vars: Vec<_> = var
+            .map(|var| (var, value.to_str().unwrap()))
+            .into_iter()
+            .collect();
+        let stubs = sandbox.path("stubs");
+        sandbox
+            .update_binary(
+                &format!("{root}/bin/envbro"),
+                stubs.to_str().unwrap(),
+                &vars,
+            )
+            .success()
+            .stdout(predicate::str::ends_with("cargo install envbro\n"));
+        assert_eq!(sandbox.curl_calls(), Vec::<String>::new());
+    }
+}
+
+/// Without `--root`, the command would install a second envbro and leave this one as it is.
+#[test]
+fn the_cargo_command_names_a_root_that_is_not_the_default() {
+    let sandbox = Sandbox::new();
+    let root = "it's mine";
+    sandbox.copy_envbro_to(&format!("{root}/bin"));
+    sandbox.track_with_cargo(root);
+    let output = sandbox
+        .update_binary(&format!("{root}/bin/envbro"), "/usr/bin:/bin", &[])
+        .success();
+    let stdout = String::from_utf8(output.get_output().stdout.clone()).unwrap();
+    let command = &stdout.trim_end()[stdout.find("cargo install").unwrap()..];
+
+    // What a shell makes of the printed command.
+    let printed = Command::new("/bin/sh")
+        .args([
+            "-c",
+            &format!("cargo() {{ printf '%s\\n' \"$@\"; }}\n{command}"),
+        ])
+        .output()
+        .unwrap();
+    let real_root = fs::canonicalize(sandbox.path(root)).unwrap();
+    assert_eq!(
+        String::from_utf8(printed.stdout).unwrap(),
+        format!("install\nenvbro\n--root\n{}\n", real_root.display())
+    );
 }

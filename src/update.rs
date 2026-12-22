@@ -6,7 +6,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -18,13 +18,13 @@ const SUMS: &str = "SHA256SUMS";
 
 pub fn run() -> Result<()> {
     let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
+    let started = std::env::current_exe().context("could not find the envbro binary to update")?;
     // The real file, so that a symlink to it stays a symlink.
-    let binary = std::env::current_exe()
-        .and_then(fs::canonicalize)
-        .context("could not find the envbro binary to update")?;
+    let binary = fs::canonicalize(&started)
+        .with_context(|| format!("could not find {}", started.display()))?;
 
-    if installed_by_cargo(&binary)? {
-        println!("envbro {current} was installed with Cargo. Update it with: cargo install envbro");
+    if let Some(command) = cargo_command(&started, &binary)? {
+        println!("envbro {current} was installed with Cargo. Update it with: {command}");
         return Ok(());
     }
 
@@ -45,12 +45,20 @@ pub fn run() -> Result<()> {
         return Ok(());
     }
 
+    let dir = binary.parent().context("the binary has no directory")?;
+    // Only to fail before the download, `replace` creates the file that counts.
+    tempfile::tempfile_in(dir)
+        .with_context(|| format!("could not write to {}, nothing was changed", dir.display()))?;
+
     println!("Downloading envbro {latest}");
-    let downloads = tempfile::tempdir().context("could not create a temporary directory")?;
+    let downloads = private_tempdir().context("could not create a temporary directory")?;
     let (sums, download) = (downloads.path().join(SUMS), downloads.path().join(&asset));
-    for (name, file) in [(SUMS, &sums), (&asset, &download)] {
+    for (name, file, max_bytes) in [(SUMS, &sums, "1000000"), (&asset, &download, "1000000000")] {
         let url = format!("{releases}/download/v{latest}/{name}");
-        curl(&url, |curl| curl.arg("--output").arg(file))?;
+        curl(&url, |curl| {
+            curl.args(["--max-filesize", max_bytes, "--output"])
+                .arg(file)
+        })?;
     }
     verify(&download, &asset, &sums)?;
     replace(&binary, &download)?;
@@ -59,13 +67,49 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
-/// Whether `cargo install` put `binary` there. It records what it installs into `<root>/bin` in
-/// `<root>/.crates.toml`, with lines like `"envbro 0.1.0 (<source>)" = ["envbro"]`.
-fn installed_by_cargo(binary: &Path) -> Result<bool> {
-    let Some(bin) = binary.parent().filter(|dir| dir.ends_with("bin")) else {
-        return Ok(false);
-    };
-    let records = bin.with_file_name(".crates.toml");
+/// The command that updates `binary` if `cargo install` put it there. `started` is the same file
+/// under the path it was started from, which can still have the symlinks that lead to it.
+fn cargo_command(started: &Path, binary: &Path) -> Result<Option<String>> {
+    // Where Cargo installs to, its first choice first.
+    let mut roots: Vec<PathBuf> = ["CARGO_INSTALL_ROOT", "CARGO_HOME"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .filter(|root| !root.is_empty())
+        .map(PathBuf::from)
+        .chain(dirs::home_dir().map(|home| home.join(".cargo")))
+        .collect();
+    let default_root = roots.first().cloned();
+    // Then where `--root` could have pointed to.
+    roots.extend(
+        [started, binary]
+            .into_iter()
+            .filter_map(|path| Some(path.parent()?.parent()?.to_path_buf())),
+    );
+
+    let name = format!("envbro{}", std::env::consts::EXE_SUFFIX);
+    for root in &roots {
+        let installed = fs::canonicalize(root.join("bin").join(&name));
+        if !installed.is_ok_and(|installed| installed == binary) || !tracks_envbro(root)? {
+            continue;
+        }
+        let root = fs::canonicalize(root)?;
+        let is_default = default_root
+            .and_then(|default| fs::canonicalize(default).ok())
+            .is_some_and(|default| default == root);
+        let mut command = "cargo install envbro".to_string();
+        if !is_default {
+            let quoted = root.display().to_string().replace('\'', r"'\''");
+            command += &format!(" --root '{quoted}'");
+        }
+        return Ok(Some(command));
+    }
+    Ok(None)
+}
+
+/// Whether Cargo installed envbro into `root`. It records that in `<root>/.crates.toml`, with
+/// lines like `"envbro 0.1.0 (<source>)" = ["envbro"]`.
+fn tracks_envbro(root: &Path) -> Result<bool> {
+    let records = root.join(".crates.toml");
     match fs::read_to_string(&records) {
         Ok(records) => Ok(records.lines().any(|line| line.starts_with("\"envbro "))),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
@@ -76,17 +120,26 @@ fn installed_by_cargo(binary: &Path) -> Result<bool> {
 /// The release file for this machine, which can differ from the target envbro was compiled for.
 fn asset() -> Result<String> {
     use std::env::consts::{ARCH, OS};
-    let platform = match OS {
-        "linux" => "unknown-linux-musl",
-        "macos" => "apple-darwin",
-        _ => "",
+    let target = match (OS, ARCH) {
+        ("linux", "x86_64") => "x86_64-unknown-linux-musl",
+        ("linux", "aarch64") => "aarch64-unknown-linux-musl",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        _ => bail!(
+            "there is no prebuilt envbro for {OS} on {ARCH}. With Rust installed, build it with: \
+             cargo install envbro"
+        ),
     };
-    ensure!(
-        !platform.is_empty() && matches!(ARCH, "x86_64" | "aarch64"),
-        "there is no prebuilt envbro for {OS} on {ARCH}. With Rust installed, build it with: \
-         cargo install envbro"
-    );
-    Ok(format!("envbro-{ARCH}-{platform}"))
+    Ok(format!("envbro-{target}"))
+}
+
+/// A directory that no other user can use, whatever the umask. Someone who can write to it could
+/// swap the binary together with its checksum.
+fn private_tempdir() -> io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder.tempdir()
 }
 
 /// Reads the version from where `<releases>/latest` redirects to: `<releases>/tag/v<version>`, or
@@ -96,7 +149,8 @@ fn latest_version(releases: &str) -> Result<Version> {
         curl.args(["--head", "--output", "/dev/null"])
             .args(["--write-out", "%{url_effective}"])
     })?;
-    url.rsplit_once("/releases/tag/v")
+    let page = url.split(['?', '#']).next().unwrap_or_default();
+    page.rsplit_once("/releases/tag/v")
         .and_then(|(_, version)| Version::parse(version).ok())
         .with_context(|| {
             format!("could not find a released version, {releases}/latest leads to {url}")
@@ -106,7 +160,12 @@ fn latest_version(releases: &str) -> Result<Version> {
 /// Requests `url` with the options that `configure` adds, and returns what curl printed.
 fn curl(url: &str, configure: impl FnOnce(&mut Command) -> &mut Command) -> Result<String> {
     let mut command = Command::new("curl");
-    command.args(["-fsSL", "--globoff", "--retry", "3"]);
+    command
+        .args(["-fsSL", "--globoff", "--proto-default", "https"])
+        .args(["--retry", "3", "--retry-max-time", "60"])
+        // Give up on a server that stays below 1000 bytes per second for 30 seconds.
+        .args(["--connect-timeout", "30"])
+        .args(["--speed-limit", "1000", "--speed-time", "30"]);
     if !url.to_ascii_lowercase().starts_with("http:") {
         // Never follow a redirect to plain HTTP.
         command.args(["--proto-redir", "=https"]);
@@ -126,11 +185,17 @@ fn curl(url: &str, configure: impl FnOnce(&mut Command) -> &mut Command) -> Resu
 /// Checks `file` against the line for `asset` in the checksum file `sums`.
 fn verify(file: &Path, asset: &str, sums: &Path) -> Result<()> {
     let sums = fs::read_to_string(sums).context("could not read the checksum file")?;
-    let expected = sums
+    let mut hashes = sums
         .lines()
         .filter_map(|line| line.split_once("  "))
-        .find_map(|(hash, name)| (name == asset).then_some(hash))
-        .with_context(|| format!("the release has no checksum for {asset}, nothing was changed"))?;
+        .filter_map(|(hash, name)| (name == asset).then_some(hash));
+    let expected = match (hashes.next(), hashes.next()) {
+        (Some(hash), None) if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            hash
+        }
+        (None, _) => bail!("the release has no checksum for {asset}, nothing was changed"),
+        _ => bail!("the release has no valid checksum for {asset}, nothing was changed"),
+    };
     let mut hasher = Sha256::new();
     io::copy(&mut File::open(file)?, &mut hasher)?;
     let actual = format!("{:x}", hasher.finalize());
@@ -151,7 +216,9 @@ fn replace(binary: &Path, new: &Path) -> Result<()> {
         .tempfile_in(dir)
         .with_context(cannot_write)?;
     io::copy(&mut File::open(new)?, &mut staged).with_context(cannot_write)?;
-    let permissions = fs::metadata(binary)?.permissions();
+    let permissions = fs::metadata(binary)
+        .with_context(|| format!("could not read {}", binary.display()))?
+        .permissions();
     staged.as_file().set_permissions(permissions)?;
     // Otherwise a power cut could leave the new name with none of its contents.
     staged.as_file().sync_all().with_context(cannot_write)?;
@@ -161,8 +228,10 @@ fn replace(binary: &Path, new: &Path) -> Result<()> {
     let runs = Command::new(&staged)
         .arg("--version")
         .stdin(Stdio::null())
-        .output()
-        .is_ok_and(|output| output.status.success());
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
     ensure!(
         runs,
         "the new envbro does not run on this machine, nothing was changed"

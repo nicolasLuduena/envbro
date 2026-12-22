@@ -107,9 +107,9 @@ Install the latest release over the `envbro` you are running:
 envbro update
 ```
 
-It downloads with `curl` and verifies the checksum before replacing anything, so a failed update leaves the current version in place. envbro never looks for updates on its own.
+It verifies the checksum before replacing anything, so a failed update leaves the current version in place. envbro never looks for updates on its own. Downloads use `curl` with your usual proxy and certificate settings, including those in `~/.curlrc`.
 
-If you installed envbro with Cargo, this only prints the command to use instead: `cargo install envbro`.
+If you installed envbro with Cargo, this only prints the command to use instead: `cargo install envbro`, with `--root` if it isn't in Cargo's default directory. That command installs the version on crates.io, even if you had built envbro from a Git repository or a local copy.
 
 ### Passphrase
 
