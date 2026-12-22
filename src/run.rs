@@ -189,6 +189,7 @@ fn wait_for(
         };
         fd_set_insert(set, fd.as_raw_fd());
     }
+    let timeout = timeout.map(whole_milliseconds);
     // SAFETY: all of them are open, because they are borrowed.
     unsafe {
         select(
@@ -196,7 +197,7 @@ fn wait_for(
             Some(&mut to_read),
             Some(&mut to_write),
             None,
-            timeout,
+            timeout.as_ref(),
         )?
     };
     let is_ready = |(fd, flags): &(BorrowedFd<'_>, PollFlags)| {
@@ -208,6 +209,17 @@ fn wait_for(
         FdSetIter::new(set).any(|ready| ready == fd.as_raw_fd())
     };
     Ok(fds.iter().map(is_ready).collect())
+}
+
+/// Rounds up. With more than 999 999 microseconds, `select` fails on macOS, and rustix rounds up to
+/// 1 000 000 of them.
+#[cfg(any(target_os = "macos", test))]
+fn whole_milliseconds(time: &Timespec) -> Timespec {
+    let milliseconds = (time.tv_nsec + 999_999) / 1_000_000;
+    Timespec {
+        tv_sec: time.tv_sec + i64::from(milliseconds == 1000),
+        tv_nsec: milliseconds % 1000 * 1_000_000,
+    }
 }
 
 /// A running command and what connects it to the outside.
@@ -649,5 +661,24 @@ impl RawMode {
 impl Drop for RawMode {
     fn drop(&mut self) {
         let _ = rustix::termios::tcsetattr(std::io::stdin(), OptionalActions::Drain, &self.before);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeouts_are_rounded_up_to_milliseconds() {
+        for (tv_nsec, expected) in [
+            (0, (2, 0)),
+            (1, (2, 1_000_000)),
+            (999_000_000, (2, 999_000_000)),
+            (999_000_001, (3, 0)),
+            (999_999_999, (3, 0)),
+        ] {
+            let rounded = whole_milliseconds(&Timespec { tv_sec: 2, tv_nsec });
+            assert_eq!((rounded.tv_sec, rounded.tv_nsec), expected, "{tv_nsec}");
+        }
     }
 }
