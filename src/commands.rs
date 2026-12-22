@@ -379,6 +379,16 @@ pub fn find(args: FindArgs<'_>, vault: Option<&OpenVault>) -> Result<()> {
             .collect();
         keys.join("\n")
     };
+    // Before anything is printed: whoever reads that may take their time, and the background process
+    // doesn't wait for so long.
+    let mut unknown = vec![];
+    for (project, envs) in &projects {
+        for (env, _) in envs.iter().filter(|(_, keys)| keys.is_empty()) {
+            let checked = vault.map(|vault| check_readable(vault, project, env));
+            unknown.extend(checked.and_then(Result::err));
+        }
+    }
+
     print(&text)?;
     if found.is_empty() {
         tell("No keys found");
@@ -386,13 +396,8 @@ pub fn find(args: FindArgs<'_>, vault: Option<&OpenVault>) -> Result<()> {
     for (_, secret, key, info) in &found {
         warn_about_expiry(secret, key, *info);
     }
-    for (project, envs) in &projects {
-        for (env, _) in envs.iter().filter(|(_, keys)| keys.is_empty()) {
-            let checked = vault.map(|vault| check_readable(vault, project, env));
-            if let Some(Err(e)) = checked {
-                tell(&format!("Warning: some keys can't be found. {e:#}"));
-            }
-        }
+    for e in unknown {
+        tell(&format!("Warning: some keys can't be found. {e:#}"));
     }
 
     Ok(())

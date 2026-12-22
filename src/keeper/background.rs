@@ -524,20 +524,29 @@ fn take_place(dir: &File) -> Result<UnixListener> {
         .with_context(|| format!("Failed to open {}", path.display()))
 }
 
-/// Ends the background process, if there is one. When this returns, it is gone and its key too.
-pub fn stop_running() -> Result<()> {
+/// Ends the background process and returns whether there was one. When this returns, it is gone and its
+/// key too.
+pub fn stop_running() -> Result<bool> {
     end_running(&open_runtime_dir()?)
 }
 
-fn end_running(dir: &File) -> Result<()> {
+/// Whether [`stop_running`] can find this process. `/proc` may be set up to hide it, because its memory
+/// is protected.
+pub fn is_visible(process: u32) -> Result<bool> {
+    let running = find_running(&process_name(&open_runtime_dir()?)?)?;
+    let mut pids = running.iter().map(|(pid, _)| pid.as_raw_nonzero().get());
+    Ok(pids.any(|pid| pid.unsigned_abs() == process))
+}
+
+fn end_running(dir: &File) -> Result<bool> {
     let name = process_name(dir)?;
     // Whatever it is busy with, it can't ignore the second one.
     let mut signals = &[Signal::TERM, Signal::KILL][..];
     // One more may have started in the meantime.
-    for _ in 0..10 {
+    for round in 0..10 {
         let running = find_running(&name).context("Can't tell whether the vault is unlocked")?;
         if running.is_empty() {
-            return check_for_outsiders();
+            return check_for_hidden().map(|()| round > 0);
         }
         for signal in signals {
             for (pid, process) in &running {
@@ -617,18 +626,32 @@ fn has_ended(process: &OwnedFd) -> bool {
     poll(&mut ended, Some(&NOW)).is_ok_and(|ready| ready > 0)
 }
 
-/// From inside a container, a background process outside can only be noticed at its socket.
-fn check_for_outsiders() -> Result<()> {
+/// From inside a container, a background process outside can only be noticed at its socket. The same goes
+/// for one that `/proc` hides.
+fn check_for_hidden() -> Result<()> {
     let path = socket_path()?;
     // If nothing answers, or a process that this one can see, it isn't the background process.
     let Ok(socket) = wire::connect(&path) else {
         return Ok(());
     };
     let peer = Peer::of(&socket)?;
-    if peer.is_me() && peer.pid.is_none() {
+    if !peer.is_me() {
+        return Ok(());
+    }
+    let Some(pid) = peer.pid else {
         bail!(
             "The vault may still be unlocked: the process at {} runs outside this container. Run \
              `envbro lock` there",
+            path.display()
+        );
+    };
+    let is_shown = fs::exists(format!("/proc/{}", pid.as_raw_nonzero()))?;
+    // It may also have ended, and left the socket to another one.
+    if !is_shown && pidfd_open(pid, PidfdFlags::empty()).is_ok() {
+        bail!(
+            "The vault may still be unlocked: /proc hides process {}, which is at {}. That is what \
+             its option hidepid does",
+            pid.as_raw_nonzero(),
             path.display()
         );
     }

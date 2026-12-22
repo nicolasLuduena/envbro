@@ -154,7 +154,9 @@ The key is gone, and the passphrase is needed again:
 * when you log out or restart, or when the compositor or logind ends,
 * after `envbro lock`, and when the background process ends for any other reason.
 
-`envbro lock` finds the background process whatever other programs have done to its socket. But run it outside of containers: inside one it may not see a process that runs outside, and then it says that the vault is locked although it isn't.
+`envbro lock` finds the background process whatever other programs have done to its socket. But run it with the same `XDG_RUNTIME_DIR` as `envbro unlock`, and outside of containers. Otherwise it may say that there is nothing to lock although the vault is unlocked.
+
+If `/proc` is mounted with `hidepid=1`, `2` or `4`, it hides the background process, so that `envbro lock` couldn't find it. `envbro unlock` then fails. Don't turn that on while the vault is unlocked.
 
 envbro notices that the screen locks in one of two ways:
 

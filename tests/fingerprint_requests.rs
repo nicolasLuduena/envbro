@@ -10,10 +10,12 @@ use desktop::*;
 use rustix::io::Errno;
 use rustix::net::{bind, connect, listen, socket_with};
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+use rustix::pty::{grantpt, ioctl_tiocgptpeer, openpt, unlockpt, OpenptFlags};
+use rustix::termios::{tcgetattr, LocalModes};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::symlink;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -335,6 +337,14 @@ fn a_prompt_never_follows_another_one_at_once() {
     assert!(ended.elapsed() < Duration::from_secs(6), "too late");
 }
 
+/// Another connection to the bus with the simulated polkit and logind.
+fn bus(d: &Desktop) -> zbus::blocking::Connection {
+    let address = d.env["ENVBRO_TEST_SYSTEM_BUS"].as_str();
+    zbus::blocking::connection::Builder::address(address)
+        .and_then(|builder| builder.build())
+        .unwrap()
+}
+
 /// With a rule on this machine that makes polkit remember approvals, another program of the user can
 /// get one for the background process, about whatever it says.
 #[test]
@@ -348,10 +358,7 @@ fn an_approval_that_another_program_got_from_polkit_does_not_count() {
     client.send(&request(&d.sb.vault(), 1, json!({"Show": "web/prod"})));
     thread::sleep(Duration::from_millis(300));
 
-    let address = d.env["ENVBRO_TEST_SYSTEM_BUS"].as_str();
-    let bus = zbus::blocking::connection::Builder::address(address)
-        .and_then(|builder| builder.build())
-        .unwrap();
+    let bus = bus(&d);
     let dbus = zbus::blocking::fdo::DBusProxy::new(&bus).unwrap();
     let mut names = dbus.list_names().unwrap().into_iter();
     let is_background = |name: &zbus::names::OwnedBusName| {
@@ -647,20 +654,29 @@ fn assert_locks_despite(planted: &str) {
     drop(full);
 }
 
-/// Like `d.command(args)`, but where `unshare` with these options puts it. `None` if this machine
-/// doesn't let users do that.
-fn command_apart(d: &Desktop, options: &str, args: &[&str]) -> Option<Command> {
-    let mut cmd = Command::new("unshare");
-    cmd.args(options.split(' '));
-    let is_allowed = Command::new("unshare")
-        .args(options.split(' '))
-        .arg("true")
-        .output()
-        .is_ok_and(|out| out.status.success());
+/// Like `d.command(args)`, but run by `unshare` with these arguments. `None` if this machine doesn't let
+/// users do that.
+fn command_apart(d: &Desktop, unshare: &[&str], args: &[&str]) -> Option<Command> {
+    is_allowed(unshare).then(|| apart(d, unshare, args))
+}
+
+fn is_allowed(unshare: &[&str]) -> bool {
+    let trial = Command::new("unshare").args(unshare).arg("true").output();
+    let is_allowed = trial.unwrap().status.success();
     if !is_allowed {
-        eprintln!("skipped: unshare {options} isn't allowed here");
-        return None;
+        // `eprintln!` would only show if the test fails.
+        let skipped = format!(
+            "SKIPPED: `unshare {}` isn't allowed here\n",
+            unshare.join(" ")
+        );
+        std::io::stderr().write_all(skipped.as_bytes()).unwrap();
     }
+    is_allowed
+}
+
+fn apart(d: &Desktop, unshare: &[&str], args: &[&str]) -> Command {
+    let mut cmd = Command::new("unshare");
+    cmd.args(unshare);
     let inner = d.command(args);
     cmd.arg(inner.get_program()).args(inner.get_args());
     cmd.env_clear().current_dir(d.path("src"));
@@ -670,13 +686,13 @@ fn command_apart(d: &Desktop, options: &str, args: &[&str]) -> Option<Command> {
             cmd.env(name, value);
         }
     }
-    Some(cmd)
+    cmd
 }
 
 #[test]
 fn lock_works_from_another_network_namespace() {
     let d = Desktop::new();
-    let Some(cmd) = command_apart(&d, "--user --map-root-user --net", &["lock"]) else {
+    let Some(cmd) = command_apart(&d, &["--user", "--map-root-user", "--net"], &["lock"]) else {
         return;
     };
     let background = d.unlock(&[]);
@@ -689,13 +705,12 @@ fn lock_works_from_another_network_namespace() {
 #[test]
 fn lock_says_so_if_the_background_process_is_outside_its_container() {
     let d = Desktop::new();
-    let apart = "--user --map-root-user --pid --fork";
     for (options, words) in [
         ("--mount-proc", "runs outside this container"),
         ("--kill-child", "processes of this container"),
     ] {
-        let options = format!("{apart} {options}");
-        let Some(cmd) = command_apart(&d, &options, &["lock"]) else {
+        let apart = ["--user", "--map-root-user", "--pid", "--fork", options];
+        let Some(cmd) = command_apart(&d, &apart, &["lock"]) else {
             return;
         };
         let background = d.unlock(&[]);
@@ -706,6 +721,122 @@ fn lock_says_so_if_the_background_process_is_outside_its_container() {
         assert!(d.start(&["lock"]).finish().status.success());
         assert!(background.process.is_gone(Duration::ZERO), "{options}");
     }
+}
+
+/// With a `/proc` that hides processes whose memory is protected, runs the script with `$0` and `$@` for
+/// the command. The leader of the user's session gets a stand-in there with the same number.
+fn hiding(d: &Desktop, script: &str, args: &[&str]) -> Option<Command> {
+    let (uid, gid) = (uid(), rustix::process::getgid().as_raw());
+    let session = zbus::blocking::Proxy::new(
+        &bus(d),
+        "org.freedesktop.login1",
+        SESSION,
+        "org.freedesktop.login1.Session",
+    );
+    let leader: u32 = session.unwrap().get_property("Leader").unwrap();
+    // The second namespace is there to be nobody special in the first one.
+    let hide = format!(
+        "mount -t proc -o hidepid=2 proc /proc && \
+         echo $(({leader} - 1)) > /proc/sys/kernel/ns_last_pid && \
+         {{ sleep 600 & }} && [ $! = {leader} ] && \
+         exec unshare --user --map-user={uid} --map-group={gid} sh -c \"$0\" \"$@\""
+    );
+    let options = "--user --map-root-user --mount --pid --fork --kill-child sh -c";
+    let mut unshare: Vec<_> = options.split(' ').collect();
+    unshare.extend([&hide, "exec \"$0\" \"$@\""]);
+    if !is_allowed(&unshare) {
+        return None;
+    }
+    *unshare.last_mut()? = script;
+    Some(apart(d, &unshare, args))
+}
+
+/// `envbro lock` goes by what is in `/proc`.
+#[test]
+fn unlock_fails_where_lock_could_not_find_the_background_process() {
+    let d = Desktop::new();
+    // At a terminal of its own.
+    let script = "exec setsid -c \"$0\" \"$@\"";
+    let Some(mut cmd) = hiding(&d, script, &["unlock"]) else {
+        return;
+    };
+    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+    let ours = openpt(flags).unwrap();
+    grantpt(&ours).unwrap();
+    unlockpt(&ours).unwrap();
+    let theirs = fs::File::from(ioctl_tiocgptpeer(&ours, flags).unwrap());
+    cmd.stdin(theirs.try_clone().unwrap());
+    cmd.stdout(theirs.try_clone().unwrap()).stderr(theirs);
+    let mut child = cmd.spawn().unwrap();
+    drop(cmd);
+    let mut terminal = fs::File::from(ours);
+    let mut printed = String::new();
+    let mut buffer = [0; 4096];
+    // Fails at the end.
+    while let Ok(n @ 1..) = terminal.read(&mut buffer) {
+        let had_asked = printed.contains("Passphrase");
+        printed += &String::from_utf8_lossy(&buffer[..n]);
+        if !had_asked && printed.contains("Passphrase") {
+            // What is typed before that gets lost.
+            while tcgetattr(&terminal)
+                .unwrap()
+                .local_modes
+                .contains(LocalModes::ECHO)
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            writeln!(terminal, "{PASS}").unwrap();
+        }
+    }
+    assert!(!child.wait().unwrap().success(), "{printed}");
+    assert!(printed.contains("hidepid"), "{printed}");
+    let background = d.inhibitors.try_iter().last().unwrap();
+    assert!(background.is_released(PATIENCE), "still has the key");
+    d.assert_locked();
+}
+
+/// Such as one that was started before `/proc` hid it.
+#[test]
+fn lock_says_so_if_the_process_at_the_socket_is_hidden() {
+    let d = Desktop::new();
+    let script = "python3 -c 'import ctypes, socket, sys, time\n\
+                  ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\n\
+                  s = socket.socket(socket.AF_UNIX)\n\
+                  s.bind(sys.argv[1])\n\
+                  s.listen()\n\
+                  time.sleep(600)' \"$XDG_RUNTIME_DIR/envbro.sock\" &\n\
+                  while ! [ -S \"$XDG_RUNTIME_DIR/envbro.sock\" ]; do sleep 0.05; done\n\
+                  sleep 0.2; \"$0\" \"$@\"";
+    let Some(cmd) = hiding(&d, script, &["lock"]) else {
+        return;
+    };
+    let out = spawn(cmd, "").finish();
+    assert_refused(&out, "hidepid");
+    assert_refused(&out, "may still be unlocked");
+}
+
+#[test]
+fn lock_says_where_it_found_nothing() {
+    let mut d = Desktop::new();
+    let background = d.unlock(&[]);
+    let real = d.path("run");
+    let other = d.path("src/run");
+    fs::create_dir(&other).unwrap();
+    let lock = |d: &Desktop| {
+        let out = d.start(&["lock"]).finish();
+        assert!(out.status.success(), "{out:?}");
+        text(&out)
+    };
+    d.env
+        .insert("XDG_RUNTIME_DIR", other.to_str().unwrap().into());
+    let printed = lock(&d);
+    assert!(printed.contains(other.to_str().unwrap()), "{printed}");
+    assert!(!printed.contains("is locked"), "{printed}");
+    assert!(!background.process.is_gone(Duration::ZERO));
+    d.env
+        .insert("XDG_RUNTIME_DIR", real.to_str().unwrap().into());
+    assert!(lock(&d).contains("The vault is locked"));
+    assert!(lock(&d).contains("Nothing to lock"));
 }
 
 #[test]
@@ -826,6 +957,32 @@ fn assert_reads_soon(purpose: &Value) {
     assert_error(&idle.receive(), "took too long");
     assert_eq!(idle.receive(), Value::Null);
     assert!(started.elapsed() < Duration::from_secs(8), "{purpose}");
+}
+
+/// Such as a pager. The background process doesn't wait that long for the next step.
+#[test]
+fn find_has_no_false_warning_if_its_output_is_read_slowly() {
+    let d = Desktop::new();
+    let long = "x".repeat(100_000);
+    let add = ["add", "web/dev", "LONG", "--description", &long];
+    assert!(d.with_passphrase(&add).status.success());
+    fs::write(d.path("src/none.env"), "# nothing\n").unwrap();
+    let register = ["register", "web", "none", "--path", "none.env"];
+    assert!(d.with_passphrase(&register).status.success());
+    d.unlock(&[]);
+    let mut child = d
+        .command(&["find"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    d.prompt_or(|| false).unwrap().answer(Answer::Approve);
+    thread::sleep(Duration::from_secs(7));
+    assert!(child.try_wait().unwrap().is_none(), "all of it fit");
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{:?}", out.status);
+    let warnings = String::from_utf8_lossy(&out.stderr);
+    assert!(!warnings.contains("can't be found"), "{warnings}");
 }
 
 /// Or an agent may go on asking. A frozen test checks the other errors.

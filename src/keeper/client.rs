@@ -1,7 +1,7 @@
 //! The side of the commands: starts and ends the background process, and asks it.
 
-use super::background::{stop_running, Start, Started};
-use super::wire::{receive, send, send_line, socket_path, to_line};
+use super::background::{is_visible, stop_running, Start, Started};
+use super::wire::{receive, runtime_dir, send, send_line, socket_path, to_line};
 use super::wire::{Access, Peer, Reply, Request, MAX_MESSAGE, PROTOCOL};
 use super::{setup, wire, LOCKED};
 use crate::access::{Purpose, Step};
@@ -108,6 +108,21 @@ pub fn unlock(vault: &Vault, reuse_minutes: Option<u8>) -> Result<()> {
             bail!("The background process ended before the vault was unlocked. Try again");
         }
     };
+    let is_visible = is_visible(background.id());
+    if !matches!(is_visible, Ok(true)) {
+        // Something may have locked the vault already.
+        let has_ended = background.try_wait()?.is_some();
+        background.kill()?;
+        background.wait()?;
+        if has_ended {
+            bail!("The vault was locked again right away");
+        }
+        is_visible.context("The vault is locked again, because `envbro lock` wouldn't work")?;
+        bail!(
+            "The vault is locked again, because `envbro lock` wouldn't work: /proc hides the \
+             background process here. That is what its option hidepid does"
+        );
+    }
 
     tell(
         "The vault is unlocked until the screen locks, the machine sleeps, you log out or you run \
@@ -136,7 +151,13 @@ pub fn unlock(vault: &Vault, reuse_minutes: Option<u8>) -> Result<()> {
 
 /// When this returns, the key is gone.
 pub fn lock() -> Result<()> {
-    stop_running()?;
-    tell("The vault is locked");
+    if stop_running()? {
+        tell("The vault is locked");
+    } else {
+        tell(&format!(
+            "Nothing to lock: there is no background process for {} (XDG_RUNTIME_DIR)",
+            runtime_dir()?.display()
+        ));
+    }
     Ok(())
 }
