@@ -1,16 +1,22 @@
 use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
+use envbro::access::{OpenVault, Purpose};
 use envbro::commands;
 use envbro::escape::tell;
 use envbro::info::InfoChange;
+use envbro::keeper;
 use envbro::name::{Key, Name, SecretName};
-use envbro::vault::{UnlockedVault, Vault};
+use envbro::vault::Vault;
 use secrecy::SecretString;
 use std::env::VarError;
 use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOCATOR: keeper::WipingAllocator = keeper::WipingAllocator;
 
 #[derive(Parser)]
 #[command(name = "envbro")]
@@ -123,6 +129,31 @@ enum Commands {
         /// Environment name
         env: Name,
     },
+    /// Lets you approve requests with your fingerprint (Linux)
+    ///
+    /// Installs one file for polkit, which asks you for the fingerprint, or for your login password.
+    /// Shows it first, and needs sudo.
+    Setup {
+        /// Remove it again, and lock the vault
+        #[arg(long)]
+        undo: bool,
+    },
+    /// Unlocks the vault until the screen locks (Linux)
+    ///
+    /// Asks for the passphrase and keeps the vault's key in the memory of a background process. Until
+    /// the vault is locked again, commands need your approval instead of the passphrase. The vault is
+    /// also locked when the machine sleeps, when you log out and by `envbro lock`.
+    Unlock {
+        /// After you approve the use of a secret, let any command use it for this long without
+        /// asking [default: ask every time]
+        #[arg(long, value_name = "MINUTES", value_parser = clap::value_parser!(u8).range(1..=60))]
+        reuse_approval: Option<u8>,
+    },
+    /// Locks the vault, so that it needs the passphrase again (Linux)
+    Lock,
+    /// The background process of `unlock`
+    #[command(hide = true)]
+    Keeper,
     /// Prints the guide for agents, or the help of a command
     Help {
         /// Command to print the help of, instead of the guide
@@ -166,6 +197,14 @@ fn main() -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
+    // Neither has to know which vault it is.
+    match cli.command {
+        Commands::Setup { undo } => return keeper::setup(undo).map(|()| ExitCode::SUCCESS),
+        Commands::Lock => return keeper::lock().map(|()| ExitCode::SUCCESS),
+        Commands::Keeper => return keeper::run_background().map(|()| ExitCode::SUCCESS),
+        _ => {}
+    }
+
     let vault = Vault::from_env()?;
     if let Some(notice) = vault.old_vault_notice() {
         // Registering is the way out, so it goes ahead and starts a new vault next to the old one.
@@ -185,7 +224,7 @@ fn main() -> Result<ExitCode> {
                 words: &words,
                 json,
             },
-            unlock_if_exists(&vault)?.as_ref(),
+            open_if_exists(&vault, Purpose::Find)?.as_ref(),
         ),
         Commands::Run { secret, command } => {
             let code = commands::run(
@@ -194,7 +233,7 @@ fn main() -> Result<ExitCode> {
                     env: &secret.env,
                     command: &command,
                 },
-                unlock(&vault)?,
+                open(&vault, Purpose::Use(secret.clone()))?,
             )?;
             return Ok(ExitCode::from(code));
         }
@@ -203,26 +242,35 @@ fn main() -> Result<ExitCode> {
             key,
             info,
             force,
-        } => commands::add(
-            commands::AddArgs {
+        } => {
+            let args = commands::AddArgs {
                 project: &secret.project,
                 env: &secret.env,
                 key: &key,
                 info,
                 force,
-            },
-            unlock_if_exists(&vault)?,
-            || create(&vault),
-        ),
-        Commands::Describe { secret, key, info } => commands::describe(
-            commands::DescribeArgs {
+            };
+            let value = match will_ask(&vault)? {
+                true => commands::before_add(&args)?,
+                false => None,
+            };
+            let purpose = Purpose::Add(secret.clone(), key.clone());
+            let opened = open_if_exists(&vault, purpose)?;
+            commands::add(args, value, opened, || create(&vault))
+        }
+        Commands::Describe { secret, key, info } => {
+            let args = commands::DescribeArgs {
                 project: &secret.project,
                 env: &secret.env,
                 key: &key,
                 info,
-            },
-            &unlock(&vault)?,
-        ),
+            };
+            if will_ask(&vault)? {
+                commands::before_describe(&args)?;
+            }
+            let purpose = Purpose::Describe(secret.clone(), key.clone());
+            commands::describe(args, &open(&vault, purpose)?)
+        }
         Commands::Set {
             project,
             env,
@@ -233,7 +281,7 @@ fn main() -> Result<ExitCode> {
                 env: &env,
                 force,
             },
-            &unlock(&vault)?,
+            &open(&vault, Purpose::Set(secret(&project, &env)))?,
         ),
         Commands::Register {
             project,
@@ -244,44 +292,52 @@ fn main() -> Result<ExitCode> {
         } => {
             // Before asking for the passphrase.
             let env_file = commands::read_env_file(&path)?;
-            commands::register(
-                commands::RegisterArgs {
-                    project: &project,
-                    env: &env,
-                    descriptions: describe.into_iter().collect(),
-                    force,
-                },
-                &env_file,
-                unlock_if_exists(&vault)?,
-                || create(&vault),
-            )
+            let args = commands::RegisterArgs {
+                project: &project,
+                env: &env,
+                descriptions: describe.into_iter().collect(),
+                force,
+            };
+            if will_ask(&vault)? {
+                commands::before_register(&args, &env_file)?;
+            }
+            let secret = secret(&project, &env);
+            let opened = open_if_exists(&vault, Purpose::Register { secret, force })?;
+            commands::register(args, &env_file, opened, || create(&vault))
         }
         Commands::Rm {
             project,
             env,
             force,
-        } => commands::remove(
-            commands::RmArgs {
+        } => {
+            let args = commands::RmArgs {
                 project: &project,
                 env: &env,
                 force,
-            },
-            &unlock(&vault)?,
-        ),
+            };
+            if will_ask(&vault)? {
+                commands::before_remove(&args)?;
+            }
+            let secret = secret(&project, &env);
+            commands::remove(args, &open(&vault, Purpose::Remove { secret, force })?)
+        }
         Commands::List { project } => commands::list(
             commands::ListArgs {
                 project: project.as_deref(),
             },
-            unlock_if_exists(&vault)?.as_ref(),
+            open_if_exists(&vault, Purpose::Find)?.as_ref(),
         ),
         Commands::Show { project, env } => commands::show(
             commands::ShowArgs {
                 project: &project,
                 env: &env,
             },
-            || unlock(&vault),
+            || open(&vault, Purpose::Show(secret(&project, &env))),
         ),
-        Commands::Help { .. } => unreachable!("handled above"),
+        Commands::Unlock { reuse_approval } => keeper::unlock(&vault, reuse_approval),
+        Commands::Help { .. } | Commands::Setup { .. } | Commands::Lock | Commands::Keeper => {
+            unreachable!("handled above")
+        }
     }?;
     Ok(ExitCode::SUCCESS)
 }
@@ -305,19 +361,44 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Cli, clap::Err
     })
 }
 
-fn unlock(vault: &Vault) -> Result<UnlockedVault> {
+fn secret(project: &Name, env: &Name) -> SecretName {
+    SecretName {
+        project: project.clone(),
+        env: env.clone(),
+    }
+}
+
+/// Whether [`open`] will ask the background process, and so the user. If that one has unlocked another
+/// vault, it says so instead.
+fn will_ask(vault: &Vault) -> Result<bool> {
+    Ok(!has_passphrase() && vault.exists()? && keeper::is_running())
+}
+
+fn has_passphrase() -> bool {
+    std::env::var_os("ENVBRO_PASSPHRASE").is_some()
+}
+
+/// With `ENVBRO_PASSPHRASE`, or else with the user's approval if the vault is unlocked, or else with
+/// the passphrase that the user types.
+fn open(vault: &Vault, purpose: Purpose) -> Result<OpenVault> {
     if !vault.exists()? {
         bail!("Environment not found");
     }
-    vault.unlock(&read_passphrase(false)?)
+    if !has_passphrase() {
+        if let Some(client) = keeper::connect(vault, &purpose)? {
+            return Ok(OpenVault::InBackground(client));
+        }
+    }
+    Ok(OpenVault::Here(vault.unlock(&read_passphrase(false)?)?))
 }
 
-fn unlock_if_exists(vault: &Vault) -> Result<Option<UnlockedVault>> {
-    vault.exists()?.then(|| unlock(vault)).transpose()
+fn open_if_exists(vault: &Vault, purpose: Purpose) -> Result<Option<OpenVault>> {
+    vault.exists()?.then(|| open(vault, purpose)).transpose()
 }
 
-fn create(vault: &Vault) -> Result<UnlockedVault> {
-    vault.unlock_or_create(&read_passphrase(true)?)
+fn create(vault: &Vault) -> Result<OpenVault> {
+    let vault = vault.unlock_or_create(&read_passphrase(true)?)?;
+    Ok(OpenVault::Here(vault))
 }
 
 /// A passphrase for a new vault is typed twice: from then on it is the only one that works.
@@ -330,6 +411,9 @@ fn read_passphrase(for_new_vault: bool) -> Result<SecretString> {
     }
     // Where the question would go.
     if !std::io::stderr().is_terminal() {
+        if !for_new_vault && keeper::is_set_up() {
+            bail!(keeper::LOCKED);
+        }
         bail!(
             "ENVBRO_PASSPHRASE is not set, and there is no terminal to ask for the passphrase at"
         );

@@ -4,8 +4,8 @@
 //! an entry: it only opens a [`SealedKey`], the form in which the vault key is stored.
 
 use aes_gcm::{
-    aead::{rand_core::RngCore, Aead, AeadCore, KeyInit, OsRng, Payload},
-    Aes256Gcm, Nonce,
+    aead::{rand_core::RngCore, Aead, AeadCore, AeadInPlace, KeyInit, OsRng, Payload},
+    Aes256Gcm, Nonce, Tag,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use argon2::{Algorithm, Argon2, Block, Params, Version};
@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 const NONCE_LEN: usize = 12;
+const KEY_LEN: usize = 32;
+const TAG_LEN: usize = 16;
 /// Far above any sensible cost, but low enough that a tampered vault can't exhaust the machine.
 const MAX_MEMORY_KIB: u32 = 1024 * 1024;
 const MAX_ITERATIONS: u32 = 64;
@@ -157,15 +159,21 @@ impl SealedKey {
 
     /// `None` if it is another passphrase.
     fn open_with(&self, sealing_key: &VaultKey, context: &[u8]) -> Result<Option<VaultKey>> {
-        let Ok(key) = sealing_key.decrypt(&self.key, context).map(Zeroizing::new) else {
-            return Ok(None);
-        };
-        let mut bytes = Zeroizing::new([0u8; 32]);
-        if key.len() != bytes.len() {
+        if self.key.len() != NONCE_LEN + KEY_LEN + TAG_LEN {
             bail!("The vault key has the wrong length");
         }
-        bytes.copy_from_slice(&key);
-        Ok(Some(VaultKey(bytes)))
+        let (nonce, rest) = self.key.split_at(NONCE_LEN);
+        let (ciphertext, tag) = rest.split_at(KEY_LEN);
+        // In place, so that the key never gets into other memory than the caller's stack.
+        let mut key = Zeroizing::new([0u8; KEY_LEN]);
+        key.copy_from_slice(ciphertext);
+        let opened = sealing_key.cipher().decrypt_in_place_detached(
+            Nonce::from_slice(nonce),
+            context,
+            &mut *key,
+            Tag::from_slice(tag),
+        );
+        Ok(opened.is_ok().then_some(VaultKey(key)))
     }
 }
 

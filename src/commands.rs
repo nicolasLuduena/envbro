@@ -1,7 +1,8 @@
+use crate::access::OpenVault;
 use crate::escape::{escape, escape_json, escape_lines, tell, unescape};
 use crate::info::{InfoChange, KeyInfo};
 use crate::name::Key;
-use crate::vault::{EnvFile, Expect, Keys, LostEntry, StoredEntry, UnlockedVault};
+use crate::vault::{EnvFile, Expect, Keys, LostEntry, StoredEntry};
 use anyhow::{anyhow, bail, Context, Result};
 use console::Style;
 use dialoguer::{theme::ColorfulTheme, Confirm, Input, Password};
@@ -92,34 +93,98 @@ pub fn read_env_file(path: &Path) -> Result<EnvFile> {
     Ok(EnvFile { filename, content })
 }
 
+// For the background process, the user has to touch the fingerprint reader. The functions `before_*`
+// look for whatever will make the command fail anyway, and are only called before asking for that. What
+// depends on the vault has to wait, even if the background process knows it: only the user can let a
+// command know what is stored.
+
+pub fn before_register(args: &RegisterArgs<'_>, new: &EnvFile) -> Result<()> {
+    let variables = new.variables()?;
+    let keys = variables.iter().map(|v| &v.key).collect();
+    check_described(&args.descriptions, &keys)?;
+    let mut described = args.descriptions.iter();
+    if let Some((key, _)) = described.find(|(_, text)| text.trim().is_empty()) {
+        bail!("The description of {key} is empty. Say what it is for with --describe {key}=TEXT");
+    }
+    Ok(())
+}
+
+/// Returns the value, unless [`add`] has to ask questions before that one.
+pub fn before_add(args: &AddArgs<'_>) -> Result<Option<Zeroizing<String>>> {
+    let AddArgs { key, info, .. } = args;
+    if can_ask() {
+        return Ok(None);
+    }
+    if info.description.is_some() {
+        check_description(key, info, None)?;
+    } else if !args.force {
+        bail!(
+            "A new key needs --description TEXT, which says what it is for. If {key} is there \
+             already, --force replaces its value"
+        );
+    }
+    read_value(key).map(Some)
+}
+
+pub fn before_describe(args: &DescribeArgs<'_>) -> Result<()> {
+    if args.info.is_empty() && !can_ask() {
+        bail!(nothing_to_change(args.key));
+    }
+    Ok(())
+}
+
+pub fn before_remove(args: &RmArgs<'_>) -> Result<()> {
+    if !args.force && !can_ask() {
+        bail!(REMOVING_NEEDS_FORCE);
+    }
+    Ok(())
+}
+
+const REMOVING_NEEDS_FORCE: &str = "Removing needs --force without a terminal";
+
+fn nothing_to_change(key: &Key) -> String {
+    format!("Nothing to change. Say what {key} is for with --description TEXT")
+}
+
+fn check_described(descriptions: &BTreeMap<Key, String>, keys: &BTreeSet<&Key>) -> Result<()> {
+    if let Some(key) = descriptions.keys().find(|key| !keys.contains(key)) {
+        bail!("--describe is given for {key}, which is not a key in the file");
+    }
+    Ok(())
+}
+
 /// Without a `vault` there is none yet. `create` makes one, once nothing else can go wrong.
 pub fn register(
     args: RegisterArgs<'_>,
     new: &EnvFile,
-    vault: Option<UnlockedVault>,
-    create: impl FnOnce() -> Result<UnlockedVault>,
+    vault: Option<OpenVault>,
+    create: impl FnOnce() -> Result<OpenVault>,
 ) -> Result<()> {
     let RegisterArgs { project, env, .. } = args;
     let variables = new.variables()?;
     let keys: BTreeSet<&Key> = variables.iter().map(|v| &v.key).collect();
-    if let Some(key) = args.descriptions.keys().find(|key| !keys.contains(key)) {
-        bail!("--describe is given for {key}, which is not a key in the file");
-    }
+    check_described(&args.descriptions, &keys)?;
 
-    let stored = match vault.as_ref().map(|vault| vault.get(project, env)) {
-        // Any other error may pass, and the stored env would still be there.
-        Some(Err(e)) if e.is::<LostEntry>() => {
-            if !args.force {
-                return Err(e.context("Can't show what would change (--force replaces it anyway)"));
+    let stored = match &vault {
+        // What is stored doesn't matter then, unless it may be intact and only can't be read now.
+        Some(vault) if args.force => match vault.check(project, env) {
+            Err(e) if e.is::<LostEntry>() => {
+                warn!("Can't show what changes: {e:#}");
+                None
             }
-            warn!("Can't show what changes: {e:#}");
-            None
-        }
-        Some(stored) => stored?,
+            checked => checked.map(|()| None)?,
+        },
+        Some(vault) => vault.get(project, env).map_err(|e| {
+            // Any other error may pass, and the stored env would still be there.
+            if e.is::<LostEntry>() {
+                return e.context("Can't show what would change (--force replaces it anyway)");
+            }
+            e
+        })?,
         None => None,
     };
     if let Some(StoredEntry { file: old, .. }) = &stored {
-        if old.content != new.content && !args.force {
+        if old.content != new.content {
             if !can_ask() {
                 bail!("{project}/{env} is stored with other content (--force replaces it)");
             }
@@ -178,17 +243,18 @@ pub fn register(
     });
     vault
         .map_or_else(create, Ok)?
-        .put(project, env, new, &changes.collect(), expect)?;
+        .put(project, env, new, changes.collect(), expect)?;
     info!("Environment {project}/{env} registered successfully");
 
     Ok(())
 }
 
-/// Adds one key. `vault` and `create` are as in [`register`].
+/// Adds one key. `vault` and `create` are as in [`register`], and `value` is from [`before_add`].
 pub fn add(
     args: AddArgs<'_>,
-    vault: Option<UnlockedVault>,
-    create: impl FnOnce() -> Result<UnlockedVault>,
+    value: Option<Zeroizing<String>>,
+    vault: Option<OpenVault>,
+    create: impl FnOnce() -> Result<OpenVault>,
 ) -> Result<()> {
     let AddArgs {
         project, env, key, ..
@@ -220,7 +286,7 @@ pub fn add(
         info.description = Some(ask_description(key, suggested)?);
     }
     check_description(key, &info, old)?;
-    let value = read_value(key)?;
+    let value = value.map_or_else(|| read_value(key), Ok)?;
     vault
         .map_or_else(create, Ok)?
         .put_key(project, env, key, &value, info, replace)?;
@@ -229,7 +295,7 @@ pub fn add(
     Ok(())
 }
 
-pub fn describe(args: DescribeArgs<'_>, vault: &UnlockedVault) -> Result<()> {
+pub fn describe(args: DescribeArgs<'_>, vault: &OpenVault) -> Result<()> {
     let DescribeArgs {
         project, env, key, ..
     } = args;
@@ -248,10 +314,10 @@ pub fn describe(args: DescribeArgs<'_>, vault: &UnlockedVault) -> Result<()> {
         info.description = Some(ask_description(key, suggested)?);
     }
     if info.is_empty() {
-        bail!("Nothing to change. Say what {key} is for with --description TEXT");
+        bail!(nothing_to_change(key));
     }
     check_description(key, &info, old)?;
-    vault.describe(project, env, key, &info)?;
+    vault.describe(project, env, key, info)?;
     info!("Described {key} in {project}/{env}");
 
     Ok(())
@@ -271,7 +337,7 @@ struct Match<'a> {
 }
 
 /// Prints the keys that any of the words applies to, starting with those that most apply to.
-pub fn find(args: FindArgs<'_>, vault: Option<&UnlockedVault>) -> Result<()> {
+pub fn find(args: FindArgs<'_>, vault: Option<&OpenVault>) -> Result<()> {
     // An agent may quote all of them together.
     let words = args.words.iter().flat_map(|arg| arg.split_whitespace());
     let words: Vec<_> = words.map(str::to_lowercase).collect();
@@ -313,6 +379,16 @@ pub fn find(args: FindArgs<'_>, vault: Option<&UnlockedVault>) -> Result<()> {
             .collect();
         keys.join("\n")
     };
+    // Before anything is printed: whoever reads that may take their time, and the background process
+    // doesn't wait for so long.
+    let mut unknown = vec![];
+    for (project, envs) in &projects {
+        for (env, _) in envs.iter().filter(|(_, keys)| keys.is_empty()) {
+            let checked = vault.map(|vault| check_readable(vault, project, env));
+            unknown.extend(checked.and_then(Result::err));
+        }
+    }
+
     print(&text)?;
     if found.is_empty() {
         tell("No keys found");
@@ -320,13 +396,8 @@ pub fn find(args: FindArgs<'_>, vault: Option<&UnlockedVault>) -> Result<()> {
     for (_, secret, key, info) in &found {
         warn_about_expiry(secret, key, *info);
     }
-    for (project, envs) in &projects {
-        for (env, _) in envs.iter().filter(|(_, keys)| keys.is_empty()) {
-            let checked = vault.map(|vault| check_readable(vault, project, env));
-            if let Some(Err(e)) = checked {
-                tell(&format!("Warning: some keys can't be found. {e:#}"));
-            }
-        }
+    for e in unknown {
+        tell(&format!("Warning: some keys can't be found. {e:#}"));
     }
 
     Ok(())
@@ -350,10 +421,10 @@ fn print(text: &str) -> Result<()> {
 
 /// Explains why an entry seems to have no keys, unless that is true. In a vault from an older envbro
 /// an entry can be any text.
-fn check_readable(vault: &UnlockedVault, project: &str, env: &str) -> Result<()> {
+fn check_readable(vault: &OpenVault, project: &str, env: &str) -> Result<()> {
     let secret = format!("{}/{}", escape(project), escape(env));
     let unknown = || format!("The keys of {secret} are unknown");
-    let file = match get_existing(vault, project, env) {
+    match vault.check(project, env) {
         Err(e) if e.is::<LostEntry>() => {
             return Err(e.context(format!(
                 "{}. Restore its file from a copy of the vault, register it again with --force, or \
@@ -361,9 +432,9 @@ fn check_readable(vault: &UnlockedVault, project: &str, env: &str) -> Result<()>
                 unknown()
             )))
         }
-        stored => stored.with_context(unknown)?.file,
-    };
-    file.variables().map(|_| ()).with_context(|| {
+        checked => checked.with_context(unknown)?,
+    }
+    vault.check_env_file(project, env).with_context(|| {
         format!(
             "{}. To fix that, write its env file with `envbro set`, correct it and register it \
              again",
@@ -425,7 +496,7 @@ fn warn_about_expiry(secret: &str, key: &Key, info: Option<&KeyInfo>) {
 
 /// Returns the exit code of the command.
 #[cfg(unix)]
-pub fn run(args: RunArgs<'_>, vault: UnlockedVault) -> Result<u8> {
+pub fn run(args: RunArgs<'_>, vault: OpenVault) -> Result<u8> {
     let RunArgs { project, env, .. } = args;
     let secret = format!("{project}/{env}");
     let file = get_existing(&vault, project, env)?.file;
@@ -445,11 +516,11 @@ pub fn run(args: RunArgs<'_>, vault: UnlockedVault) -> Result<u8> {
 }
 
 #[cfg(not(unix))]
-pub fn run(_: RunArgs<'_>, _: UnlockedVault) -> Result<u8> {
+pub fn run(_: RunArgs<'_>, _: OpenVault) -> Result<u8> {
     bail!("envbro run doesn't work on this system yet")
 }
 
-pub fn set_env(args: SetArgs<'_>, vault: &UnlockedVault) -> Result<()> {
+pub fn set_env(args: SetArgs<'_>, vault: &OpenVault) -> Result<()> {
     let stored = get_existing(vault, args.project, args.env)?.file;
     let target_file_path = std::env::current_dir()?.join(&stored.filename);
     let new_content = stored.text()?;
@@ -495,14 +566,14 @@ pub fn set_env(args: SetArgs<'_>, vault: &UnlockedVault) -> Result<()> {
     Ok(())
 }
 
-pub fn remove(args: RmArgs<'_>, vault: &UnlockedVault) -> Result<()> {
+pub fn remove(args: RmArgs<'_>, vault: &OpenVault) -> Result<()> {
     // With --force the content isn't needed, so a damaged entry can be removed too.
     let shown = if args.force {
         None
     } else {
         let stored = get_existing(vault, args.project, args.env)?;
         if !can_ask() {
-            bail!("Removing needs --force without a terminal");
+            bail!(REMOVING_NEEDS_FORCE);
         }
         let content = String::from_utf8_lossy(&stored.file.content);
         if !confirm(&format!(
@@ -522,7 +593,7 @@ pub fn remove(args: RmArgs<'_>, vault: &UnlockedVault) -> Result<()> {
     Ok(())
 }
 
-pub fn list(args: ListArgs<'_>, vault: Option<&UnlockedVault>) -> Result<()> {
+pub fn list(args: ListArgs<'_>, vault: Option<&OpenVault>) -> Result<()> {
     let projects = list_all(vault)?;
     if let Some(p) = args.project {
         println!("{}", p);
@@ -543,7 +614,7 @@ pub fn list(args: ListArgs<'_>, vault: Option<&UnlockedVault>) -> Result<()> {
 }
 
 /// Asks for the vault only if it may show something.
-pub fn show(args: ShowArgs<'_>, unlock: impl FnOnce() -> Result<UnlockedVault>) -> Result<()> {
+pub fn show(args: ShowArgs<'_>, unlock: impl FnOnce() -> Result<OpenVault>) -> Result<()> {
     if !at_terminal() {
         bail!(
             "envbro show prints secrets, so it only works at a terminal. \
@@ -562,11 +633,11 @@ pub fn show(args: ShowArgs<'_>, unlock: impl FnOnce() -> Result<UnlockedVault>) 
 }
 
 /// Without a vault there is nothing in it.
-fn list_all(vault: Option<&UnlockedVault>) -> Result<BTreeMap<String, BTreeMap<String, Keys>>> {
-    vault.map_or_else(|| Ok(BTreeMap::new()), UnlockedVault::list)
+fn list_all(vault: Option<&OpenVault>) -> Result<BTreeMap<String, BTreeMap<String, Keys>>> {
+    vault.map_or_else(|| Ok(BTreeMap::new()), OpenVault::list)
 }
 
-fn get_existing(vault: &UnlockedVault, project: &str, env: &str) -> Result<StoredEntry> {
+fn get_existing(vault: &OpenVault, project: &str, env: &str) -> Result<StoredEntry> {
     vault.get(project, env)?.context("Environment not found")
 }
 

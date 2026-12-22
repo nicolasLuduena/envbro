@@ -52,12 +52,16 @@ If only the user has the value, give them the command without `< token.txt` to r
 
 ## When the vault doesn't open
 
-envbro takes the vault's passphrase from `ENVBRO_PASSPHRASE`, or asks for it at a terminal. These errors mean that you can't open the vault:
+envbro takes the vault's passphrase from `ENVBRO_PASSPHRASE`, or asks for it at a terminal. If the user has unlocked the vault with `envbro unlock`, a prompt on their screen asks them to approve each request instead, and envbro waits a minute for them. These errors mean that you can't open the vault:
 
+- `The vault is locked`: ask the user to run `envbro unlock` in a terminal of their own.
+- `The user declined the request`: don't repeat it. Ask them how to go on.
+- `The request was not approved`: their finger or password didn't work. Ask them before you try again.
+- `Nobody answered the prompt`: tell them what you need, and try again when they are back.
 - `ENVBRO_PASSPHRASE is not set`: the passphrase is missing.
 - `Wrong passphrase`: it isn't the one of this vault.
 
-Only the user can fix these, and the same goes for a `Passphrase` prompt and any other error about the vault itself. Stop there, without answering the prompt or repairing the vault, and tell them what envbro said. If it is about the passphrase, ask them to set `ENVBRO_PASSPHRASE` in the environment you run in. Leave the passphrase to them: don't guess it, search for it, print it or have it pasted into the chat. Don't get the secret from somewhere else either, unless they say so.
+Only the user can fix these, and the same goes for a `Passphrase` prompt and any other error about the vault itself. Stop there, without answering the prompt or repairing the vault, and tell them what envbro said. If the passphrase is missing or wrong, ask them to set `ENVBRO_PASSPHRASE` in the environment you run in. Leave the passphrase to them: don't guess it, search for it, print it or have it pasted into the chat. Don't get the secret from somewhere else either, unless they say so.
 
 ## Rules
 

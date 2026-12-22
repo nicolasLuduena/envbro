@@ -29,8 +29,14 @@ pub struct Sandbox {
 impl Sandbox {
     pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        for sub in ["vault", "home", "tmp", "src"] {
+        for sub in ["vault", "home", "tmp", "src", "run", "actions"] {
             fs::create_dir(dir.path().join(sub)).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let private = fs::Permissions::from_mode(0o700);
+            fs::set_permissions(dir.path().join("run"), private).unwrap();
         }
         Self { dir }
     }
@@ -46,6 +52,9 @@ impl Sandbox {
             ("ENVBRO_PASSPHRASE", PathBuf::from(pass)),
             ("HOME", self.dir.path().join("home")),
             ("TMPDIR", self.dir.path().join("tmp")),
+            // Or the tests would see the setup and the unlocked vault of whoever runs them.
+            ("XDG_RUNTIME_DIR", self.dir.path().join("run")),
+            ("ENVBRO_TEST_POLICY_DIR", self.dir.path().join("actions")),
         ]
     }
 

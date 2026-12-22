@@ -9,6 +9,7 @@ Tired of juggling multiple environment files? EnvBro is here to help! This CLI (
 * **Find**: Find the right key by what it is for with `envbro find`.
 * **Run**: Run a command with a secret in its environment, without printing it, using `envbro run`.
 * **Add** and **Describe**: Add single keys and say what they are for, with `envbro add` and `envbro describe`.
+* **Unlock**: Type the passphrase once and approve each use with your fingerprint, with `envbro unlock` (Linux).
 * **Help**: Teach your agents all of this with `envbro help`.
 * **Register**: Add a new environment to a project from a local file using `envbro register`.
 * **Set**: Set the environment for a project by running `envbro set`.
@@ -108,7 +109,72 @@ envbro help --skill > ~/.claude/skills/envbro/SKILL.md
 
 Other agents have another folder for skills. Run this again when you update envbro, so that the skill matches the installed version.
 
-An agent usually has no terminal to type the passphrase at, so it needs `ENVBRO_PASSPHRASE` in its environment. `envbro help <command>` and `--help` print the help of single commands.
+An agent usually has no terminal to type the passphrase at, so it needs `ENVBRO_PASSPHRASE` in its environment, or your fingerprint (see below). `envbro help <command>` and `--help` print the help of single commands.
+
+### Approve With Your Fingerprint
+
+On Linux you can type the passphrase once and then approve what your agents do by touching the fingerprint reader. The agents don't need `ENVBRO_PASSPHRASE` for that.
+
+```bash
+envbro setup     # once, needs sudo
+envbro unlock    # asks for the passphrase
+envbro lock      # when you want the passphrase to be needed again
+```
+
+You need a desktop session with polkit and a polkit agent, which is what shows the prompt. How it asks is up to your system: without a reader, or without a fingerprint of yours, that is usually your login password.
+
+**`envbro setup`** installs one file, a polkit policy for your user in `/usr/share/polkit-1/actions`. It shows you the file and the `sudo` command first, and never runs envbro itself as root. You don't have to repeat it when you update envbro. `envbro setup --undo` removes the file again and locks the vault.
+
+**`envbro unlock`** has to run in a terminal that you opened on the desktop, not over SSH or in a `tmux` that was started elsewhere. Otherwise the prompts have nowhere to appear. It starts a background process that keeps the vault's key in its memory. Other envbro commands ask this process, and it asks you. It never gives the key away, only what you have approved:
+
+| Command | How often it asks |
+| --- | --- |
+| `find`, `list` | once in 10 minutes, for all of them |
+| `run` | every time, unless you use `--reuse-approval` |
+| `show`, `set`, `add`, `describe`, `register`, `rm` | every time |
+
+With `envbro unlock --reuse-approval 5`, a touch for `run` lets **any** command use the same secret for the next 5 minutes, not only the one that asked. You can choose 1 to 60 minutes. This is only kept until the vault is locked, and only someone with the passphrase can change it.
+
+If you decline, or don't answer for a minute, the command fails and gets nothing. Env files over 32 MB only work with `ENVBRO_PASSPHRASE`. If `ENVBRO_PASSPHRASE` is set, commands use that and never ask, so take it out of your agents' environment.
+
+#### What the prompt can and can't tell you
+
+The prompt names the secret first and then the command that asks, for example `envbro: use github/triage, for: gh issue list`. With `--reuse-approval 5` it says `envbro: let any command use github/triage for 5 min, asked by: gh issue list`.
+
+envbro only does what its prompt says, with the secret that it names. **The command is no proof.** It is what the asking program says its command line is, and any program can make that up. It can also be cut off, and it doesn't show what a script does. If a prompt comes when you don't expect one, decline it.
+
+After each prompt, envbro waits for a second before it shows the next one, so that your finger doesn't approve something you haven't read. After prompts that you didn't approve it waits up to 3 seconds.
+
+#### When the vault gets locked
+
+The key is gone, and the passphrase is needed again:
+
+* when the screen locks, see below,
+* before the machine sleeps or hibernates. envbro makes it wait until the key is gone,
+* when you log out or restart, or when the compositor or logind ends,
+* after `envbro lock`, and when the background process ends for any other reason.
+
+`envbro lock` finds the background process whatever other programs have done to its socket. But run it with the same `XDG_RUNTIME_DIR` as `envbro unlock`, and outside of containers. Otherwise it may say that there is nothing to lock although the vault is unlocked.
+
+If `/proc` is mounted with `hidepid=1`, `2` or `4`, it hides the background process, so that `envbro lock` couldn't find it. `envbro unlock` then fails. Don't turn that on while the vault is unlocked.
+
+envbro notices that the screen locks in one of two ways:
+
+* The compositor says so. Hyprland does, with any lock screen, which includes Omarchy.
+* The lock screen tells logind, with its `Lock` signal or `LockedHint`. Not every lock screen does that, and envbro can't tell if yours does. `loginctl lock-session` also counts.
+
+If the compositor doesn't offer it, `envbro unlock` prints a warning. Then let whatever locks your screen run `envbro lock` as well. With `swayidle`, for example: `swayidle timeout 300 'envbro lock; swaylock -f'`.
+
+#### What it doesn't protect against
+
+* Malware that runs as your user. For example, it can:
+  * wait until you approve something, and read the secret from the command that gets it,
+  * replace envbro, or take the place of its background process, which then gets the value that you type for `envbro add`,
+  * register a polkit agent of its own, which shows you another text than envbro's,
+  * make so many requests that your own ones have to wait or fail.
+* Root, and polkit rules that root has set. envbro refuses if polkit approves something without asking you.
+
+The key itself is locked in memory, so it doesn't get into the swap. The background process writes no core dumps, and your other processes can't read its memory. If the system doesn't allow this, `envbro unlock` fails. Values and the passphrase are only in its memory for a moment and are wiped after that, but that part of its memory isn't kept out of the swap. The same goes for the key while a vault from an older version is upgraded, which happens once. Internal values of the cipher that are derived from the key aren't all wiped before the process ends.
 
 ### Register New Environment
 
@@ -176,7 +242,7 @@ The vault has a random key that encrypts every environment, and the passphrase p
 
 The vault is a folder of encrypted files, `~/.envbro` by default, and envbro never sends it anywhere. Several `envbro` processes can use it at once.
 
-Everything about your env files is encrypted: contents, names, filenames and what each key is for. So every command, `list` included, needs the passphrase. Without it, the folder only shows how many environments there are and how big their files are. envbro refuses contents that were changed or swapped, but it can't tell if someone who can write to the folder puts back an older version of it.
+Everything about your env files is encrypted: contents, names, filenames and what each key is for. So every command, `list` included, needs the passphrase or [your approval](#approve-with-your-fingerprint). Without it, the folder only shows how many environments there are and how big their files are. envbro refuses contents that were changed or swapped, but it can't tell if someone who can write to the folder puts back an older version of it.
 
 To move a vault to another machine, copy the whole folder.
 
@@ -192,7 +258,7 @@ Older versions of envbro kept the vault in an [Iroh](https://iroh.computer) data
 
 ### Environment Variables
 
-* `ENVBRO_PASSPHRASE`: use this passphrase instead of prompting for one.
+* `ENVBRO_PASSPHRASE`: use this passphrase instead of prompting for one, and instead of asking for your approval.
 * `ENVBRO_ROOT`: keep the vault in this directory instead of `~/.envbro`.
 
 **Troubleshooting**
