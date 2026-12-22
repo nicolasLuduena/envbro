@@ -15,8 +15,7 @@ Use this when you want to revoke access for a specific user or group going forwa
 1.  **Generate a New Key**: Derive `VaultKey_v2` from a new passphrase.
 2.  **Re-Encrypt Head**: Take the *current* `.env` state, encrypt it with `VaultKey_v2`, and store it as new blobs.
 3.  **Update Manifest**: Point the manifest at the new blobs and mark the change (e.g., `KeyRotation: true`).
-4.  **Re-Share**: Share the rotated vault (`envbro share`) *only* with the remaining trusted team members.
-    *   *Effect*: The compromised user (with `VaultKey_v1`) can still read old blobs, but will fail to decrypt any new ones.
+    *   *Effect*: The compromised user (with `VaultKey_v1`) can still read old copies of the vault, but will fail to decrypt any new ones.
 
 ## Protocol 2: The "Scorched Earth" (Mitigating the Past)
 Use this when the actual secrets (API Keys) are compromised.
@@ -27,7 +26,7 @@ Use this when the actual secrets (API Keys) are compromised.
     *   Create a *brand new* vault.
     *   Add the *new* credentials.
     *   Encrypt with a *new* `VaultKey`.
-3.  **Abandon the Old Vault**: Tell the team to drop the old vault and clone the new one.
+3.  **Abandon the Old Vault**: Tell the team to drop the old vault and use the new one.
     *   *Effect*: The old vault contains useless (revoked) keys. The new vault is clean and secure.
 
 ## Implementation Requirements

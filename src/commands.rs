@@ -1,43 +1,28 @@
-use crate::security;
-use crate::store::{SharableStore, Store};
+use crate::vault::{EnvFile, UnlockedVault, Vault};
 use anyhow::{bail, Context, Result};
 use console::Style;
 use dialoguer::{theme::ColorfulTheme, Confirm};
-use secrecy::SecretString;
 use similar::{ChangeTag, TextDiff};
 use std::fs;
 use std::path::Path;
 use tracing::info;
 
-pub enum RegisterSource {
-    Local {
-        path: String,
-    },
-    Remote {
-        ticket: String,
-        filename: Option<String>,
-    },
-}
-
 pub struct RegisterArgs<'a> {
     pub project: &'a str,
     pub env: &'a str,
     pub force: bool,
-    pub passphrase: Option<&'a SecretString>,
 }
 
 pub struct SetArgs<'a> {
     pub project: &'a str,
     pub env: &'a str,
     pub force: bool,
-    pub passphrase: &'a SecretString,
 }
 
 pub struct RmArgs<'a> {
     pub project: &'a str,
     pub env: &'a str,
     pub force: bool,
-    pub passphrase: &'a SecretString,
 }
 
 pub struct ListArgs<'a> {
@@ -47,112 +32,40 @@ pub struct ListArgs<'a> {
 pub struct ShowArgs<'a> {
     pub project: &'a str,
     pub env: &'a str,
-    pub passphrase: &'a SecretString,
 }
 
-pub struct ShareArgs<'a> {
-    pub project: &'a str,
-    pub env: &'a str,
-}
-
-pub async fn register(
-    args: RegisterArgs<'_>,
-    source: RegisterSource,
-    store: &impl Store,
-) -> Result<()> {
-    if args.env.contains('/') {
-        bail!("Environment name cannot contain /");
+/// Reads the local file to register.
+pub fn read_env_file(path: &Path) -> Result<EnvFile> {
+    if !path.is_file() {
+        bail!("Target file doesn't exist or is not a file");
     }
+    let content = fs::read(path).context("Failed to read target file")?;
+    std::str::from_utf8(&content).context("Target file is not valid UTF-8")?;
+    let filename = path
+        .file_name()
+        .context("Invalid target filename")?
+        .to_string_lossy()
+        .to_string();
+    Ok(EnvFile { filename, content })
+}
 
-    // Determine the filename and content source
-    let (target_filename, encrypted_content_bytes) = match source {
-        RegisterSource::Local { path } => {
-            // Local registration: read from file
-            let passphrase = args
-                .passphrase
-                .context("Passphrase required for local registration")?;
+pub fn register(args: RegisterArgs<'_>, new: &EnvFile, vault: &UnlockedVault) -> Result<()> {
+    if let Some(old) = vault.get(args.project, args.env)? {
+        if old.content != new.content {
+            println!("What you have stored now vs What will be stored if you continue:");
+            print_diff(&text(&old)?, &text(new)?);
 
-            let target_path = Path::new(&path);
-            if !target_path.exists() || !target_path.is_file() {
-                bail!("Target file doesn't exist or is not a file");
-            }
-
-            let new_content_bytes = fs::read(target_path).context("Failed to read target file")?;
-            // Verify it is UTF-8
-            let _ = std::str::from_utf8(&new_content_bytes)
-                .context("Target file is not valid UTF-8")?;
-
-            let filename = target_path
-                .file_name()
-                .context("Invalid target filename")?
-                .to_string_lossy()
-                .to_string();
-
-            let encrypted = security::encrypt(&new_content_bytes, passphrase)?;
-            (filename, encrypted)
-        }
-        RegisterSource::Remote { ticket, filename } => {
-            // Remote registration: download from P2P
-            let filename = filename.unwrap_or_else(|| ".env".to_string());
-
-            let (hash, encrypted_bytes) = crate::network::fetch_from_ticket(&ticket).await?;
-
-            info!("Downloaded blob with hash: {}", hash);
-
-            (filename, encrypted_bytes)
-        }
-    };
-
-    // Check existing and show diff if applicable
-    if let Ok((_, existing_encrypted)) = store.get(args.project, args.env).await {
-        if args.passphrase.is_some() {
-            // Only show diff if we have a passphrase to decrypt
-            let old_content_bytes =
-                security::decrypt(&existing_encrypted, args.passphrase.unwrap())
-                    .context("Failed to decrypt existing env file")?;
-            let old_content = String::from_utf8(old_content_bytes)
-                .context("Stored content is not valid UTF-8")?;
-
-            let new_content_bytes =
-                security::decrypt(&encrypted_content_bytes, args.passphrase.unwrap())
-                    .context("Failed to decrypt new content")?;
-            let new_content =
-                String::from_utf8(new_content_bytes).context("New content is not valid UTF-8")?;
-
-            if old_content != new_content {
-                println!("What you have stored now vs What will be stored if you continue:");
-                print_diff(&old_content, &new_content);
-
-                if !args.force
-                    && !Confirm::with_theme(&ColorfulTheme::default())
-                        .with_prompt("Are you sure you want to change the stored env?")
-                        .interact()?
-                {
-                    return Ok(());
-                }
-            }
-        } else if !args.force {
-            // Remote registration without passphrase: just ask for overwrite confirmation
-            if !Confirm::with_theme(&ColorfulTheme::default())
-                .with_prompt(format!(
-                    "Environment {}/{} already exists. Overwrite?",
-                    args.project, args.env
-                ))
-                .interact()?
+            if !args.force
+                && !Confirm::with_theme(&ColorfulTheme::default())
+                    .with_prompt("Are you sure you want to change the stored env?")
+                    .interact()?
             {
                 return Ok(());
             }
         }
     }
 
-    store
-        .put(
-            args.project,
-            args.env,
-            &target_filename,
-            &encrypted_content_bytes,
-        )
-        .await?;
+    vault.put(args.project, args.env, new)?;
     info!(
         "Environment {}/{} registered successfully",
         args.project, args.env
@@ -161,19 +74,10 @@ pub async fn register(
     Ok(())
 }
 
-pub async fn set_env(args: SetArgs<'_>, store: &impl Store) -> Result<()> {
-    let (target_file_name, encrypted_stored) = match store.get(args.project, args.env).await {
-        Ok(data) => data,
-        Err(_) => bail!("Environment not found"),
-    };
-
-    let target_file_path = std::env::current_dir()?.join(&target_file_name);
-
-    let decrypted_content_bytes = security::decrypt(&encrypted_stored, args.passphrase)
-        .context("Failed to decrypt stored env file")?;
-
-    let new_content =
-        String::from_utf8(decrypted_content_bytes).context("Stored content is not valid UTF-8")?;
+pub fn set_env(args: SetArgs<'_>, vault: &UnlockedVault) -> Result<()> {
+    let stored = get_existing(vault, args.project, args.env)?;
+    let target_file_path = std::env::current_dir()?.join(&stored.filename);
+    let new_content = text(&stored)?;
 
     if target_file_path.exists() {
         let old_content =
@@ -210,25 +114,19 @@ pub async fn set_env(args: SetArgs<'_>, store: &impl Store) -> Result<()> {
     #[cfg(not(unix))]
     fs::write(&target_file_path, new_content.as_bytes())
         .context("Failed to write target env file")?;
-    info!("{} set to {}", args.env, target_file_name);
+    info!("{} set to {}", args.env, stored.filename);
 
     Ok(())
 }
 
-pub async fn remove(args: RmArgs<'_>, store: &impl Store) -> Result<()> {
-    let Ok((_, encrypted_content)) = store.get(args.project, args.env).await else {
-        bail!("Environment not found");
-    };
-
-    let content_bytes = security::decrypt(&encrypted_content, args.passphrase)
-        .context("Failed to decrypt env file for confirmation")?;
-    let content = String::from_utf8_lossy(&content_bytes);
-
+pub fn remove(args: RmArgs<'_>, vault: &UnlockedVault) -> Result<()> {
+    // With --force the content isn't needed, so a damaged entry can be removed too.
     if !args.force {
+        let stored = get_existing(vault, args.project, args.env)?;
         if !Confirm::with_theme(&ColorfulTheme::default())
             .with_prompt(format!(
                 "Are you sure you want to remove this?:\n\n{}",
-                content
+                String::from_utf8_lossy(&stored.content)
             ))
             .interact()?
         {
@@ -243,79 +141,51 @@ pub async fn remove(args: RmArgs<'_>, store: &impl Store) -> Result<()> {
         }
     }
 
-    store.delete(args.project, args.env).await?;
+    vault.delete(args.project, args.env)?;
     info!("Removed env: {}", args.env);
 
     Ok(())
 }
 
-pub async fn list(args: ListArgs<'_>, store: &impl Store) -> Result<()> {
+pub fn list(args: ListArgs<'_>, vault: &Vault) -> Result<()> {
+    let projects = vault.list()?;
     if let Some(p) = args.project {
         println!("{}", p);
-        let envs = store.list_envs(p).await?;
-        if envs.is_empty() {
-            println!("  (no environments)");
+        match projects.get(p) {
+            Some(envs) => print_envs(envs),
+            None => println!("  (no environments)"),
         }
-        for env in envs {
-            println!("  {}", env);
-        }
+    } else if projects.is_empty() {
+        println!("No projects found.");
     } else {
-        let projects = store.list_projects().await?;
-        if projects.is_empty() {
-            println!("No projects found.");
-            return Ok(());
-        }
-        for p in projects {
+        for (p, envs) in &projects {
             println!("{}", p);
-            let envs = store.list_envs(&p).await?;
-            for env in envs {
-                println!("  {}", env);
-            }
+            print_envs(envs);
         }
     }
 
     Ok(())
 }
 
-pub async fn show(args: ShowArgs<'_>, store: &impl Store) -> Result<()> {
-    match store.get(args.project, args.env).await {
-        Ok((_, encrypted_content)) => {
-            let content_bytes = security::decrypt(&encrypted_content, args.passphrase)?;
-            let content = String::from_utf8_lossy(&content_bytes);
-            println!("{}", content);
-        }
-        Err(_) => {
-            bail!("Environment not found");
-        }
-    }
+pub fn show(args: ShowArgs<'_>, vault: &UnlockedVault) -> Result<()> {
+    let stored = get_existing(vault, args.project, args.env)?;
+    println!("{}", String::from_utf8_lossy(&stored.content));
 
     Ok(())
 }
 
-pub async fn share(args: ShareArgs<'_>, store: &impl SharableStore) -> Result<()> {
-    // Get the hash for this environment
-    let hash = store.get_hash(args.project, args.env).await?;
+fn get_existing(vault: &UnlockedVault, project: &str, env: &str) -> Result<EnvFile> {
+    vault.get(project, env)?.context("Environment not found")
+}
 
-    // Create network node with shared store
-    let (ticket, network) = store.start_share_session(&hash).await?;
+fn text(file: &EnvFile) -> Result<String> {
+    String::from_utf8(file.content.clone()).context("Env file is not valid UTF-8")
+}
 
-    info!("Sharing environment: {}/{}", args.project, args.env);
-    println!("\nTo clone this environment, run:");
-    println!(
-        "  envbro register {} {} --ticket {}\n",
-        args.project, args.env, ticket
-    );
-    println!("Press Ctrl+C to stop sharing...");
-
-    // Wait for Ctrl+C
-    tokio::signal::ctrl_c()
-        .await
-        .context("Failed to listen for Ctrl+C")?;
-
-    info!("Shutting down...");
-    network.shutdown().await?;
-
-    Ok(())
+fn print_envs(envs: &[String]) {
+    for env in envs {
+        println!("  {}", env);
+    }
 }
 
 // Helper to show diff

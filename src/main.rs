@@ -1,12 +1,10 @@
-mod commands;
-mod network;
-mod security;
-mod store;
-
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
+use envbro::commands;
+use envbro::vault::{UnlockedVault, Vault};
 use secrecy::SecretString;
-use store::Store as _;
+use std::path::PathBuf;
+use tracing::warn;
 
 #[derive(Parser)]
 #[command(name = "envbro")]
@@ -36,14 +34,8 @@ enum Commands {
         /// Environment name
         env: String,
         /// Path to a local environment file
-        #[arg(long, conflicts_with = "ticket")]
-        path: Option<String>,
-        /// Iroh ticket for remote environment
-        #[arg(long, conflicts_with = "path")]
-        ticket: Option<String>,
-        /// Target filename (used with --ticket, default: .env)
-        #[arg(long, requires = "ticket", conflicts_with = "path")]
-        filename: Option<String>,
+        #[arg(long)]
+        path: PathBuf,
         /// Skip confirmation prompts
         #[arg(short, long)]
         force: bool,
@@ -71,17 +63,9 @@ enum Commands {
         /// Environment name
         env: String,
     },
-    /// Shares an environment via P2P
-    Share {
-        /// Project name
-        project: String,
-        /// Environment name
-        env: String,
-    },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -92,131 +76,96 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
-    // Initialize store
-    let store = crate::store::iroh::IrohStore::new().await?;
-
-    // Fail on a mistyped project/env before asking for the passphrase.
-    if let Commands::Set { project, env, .. }
-    | Commands::Rm { project, env, .. }
-    | Commands::Show { project, env } = &cli.command
-    {
-        if store.get_hash(project, env).await.is_err() {
-            anyhow::bail!("Environment not found");
+    let vault = Vault::from_env()?;
+    if let Some(notice) = vault.old_vault_notice() {
+        // Registering is the way out, so it goes ahead and starts a new vault next to the old one.
+        if !vault.exists()? && !matches!(cli.command, Commands::Register { .. }) {
+            bail!(notice);
         }
+        warn!("{notice}");
     }
-
-    let passphrase_input = match &cli.command {
-        Commands::List { .. } | Commands::Share { .. } => None, // Not needed for listing or sharing
-        Commands::Register {
-            ticket: Some(_), ..
-        } => None, // Not needed for remote registration (blob already encrypted)
-        _ => {
-            if let Ok(p) = std::env::var("ENVBRO_PASSPHRASE") {
-                Some(SecretString::from(p))
-            } else {
-                Some(SecretString::from(
-                    dialoguer::Password::new()
-                        .with_prompt("Passphrase")
-                        .interact()?,
-                ))
-            }
-        }
-    };
-
-    let passphrase = passphrase_input.as_ref();
 
     match cli.command {
         Commands::Set {
             project,
             env,
             force,
-        } => {
-            commands::set_env(
-                commands::SetArgs {
-                    project: &project,
-                    env: &env,
-                    force,
-                    passphrase: passphrase.expect("Passphrase required for set"),
-                },
-                &store,
-            )
-            .await?
-        }
+        } => commands::set_env(
+            commands::SetArgs {
+                project: &project,
+                env: &env,
+                force,
+            },
+            &unlock(&vault)?,
+        ),
         Commands::Register {
             project,
             env,
             path,
-            ticket,
-            filename,
             force,
         } => {
-            let source = if let Some(p) = path {
-                commands::RegisterSource::Local { path: p }
-            } else if let Some(t) = ticket {
-                commands::RegisterSource::Remote {
-                    ticket: t,
-                    filename,
-                }
-            } else {
-                anyhow::bail!("Must provide either --path or --ticket");
-            };
-
-            let args = commands::RegisterArgs {
-                project: &project,
-                env: &env,
-                force,
-                passphrase,
-            };
-
-            commands::register(args, source, &store).await?
+            if env.contains('/') {
+                bail!("Environment name cannot contain /");
+            }
+            // Before a new vault is created, and before asking for the passphrase.
+            let env_file = commands::read_env_file(&path)?;
+            let passphrase = read_passphrase(!vault.exists()?)?;
+            commands::register(
+                commands::RegisterArgs {
+                    project: &project,
+                    env: &env,
+                    force,
+                },
+                &env_file,
+                &vault.unlock_or_create(&passphrase)?,
+            )
         }
         Commands::Rm {
             project,
             env,
             force,
-        } => {
-            commands::remove(
-                commands::RmArgs {
-                    project: &project,
-                    env: &env,
-                    force,
-                    passphrase: passphrase.expect("Passphrase required for rm"),
-                },
-                &store,
-            )
-            .await?
-        }
-        Commands::List { project } => {
-            commands::list(
-                commands::ListArgs {
-                    project: project.as_deref(),
-                },
-                &store,
-            )
-            .await?
-        }
-        Commands::Show { project, env } => {
-            commands::show(
-                commands::ShowArgs {
-                    project: &project,
-                    env: &env,
-                    passphrase: passphrase.expect("Passphrase required for show"),
-                },
-                &store,
-            )
-            .await?
-        }
-        Commands::Share { project, env } => {
-            commands::share(
-                commands::ShareArgs {
-                    project: &project,
-                    env: &env,
-                },
-                &store,
-            )
-            .await?
-        }
+        } => commands::remove(
+            commands::RmArgs {
+                project: &project,
+                env: &env,
+                force,
+            },
+            &unlock(&vault)?,
+        ),
+        Commands::List { project } => commands::list(
+            commands::ListArgs {
+                project: project.as_deref(),
+            },
+            &vault,
+        ),
+        Commands::Show { project, env } => commands::show(
+            commands::ShowArgs {
+                project: &project,
+                env: &env,
+            },
+            &unlock(&vault)?,
+        ),
     }
+}
 
-    Ok(())
+fn unlock(vault: &Vault) -> Result<UnlockedVault> {
+    if !vault.exists()? {
+        bail!("Environment not found");
+    }
+    vault.unlock(&read_passphrase(false)?)
+}
+
+/// A passphrase for a new vault is typed twice: from then on it is the only one that works.
+fn read_passphrase(for_new_vault: bool) -> Result<SecretString> {
+    if let Ok(passphrase) = std::env::var("ENVBRO_PASSPHRASE") {
+        return Ok(passphrase.into());
+    }
+    let prompt = if for_new_vault {
+        dialoguer::Password::new()
+            .with_prompt("Passphrase for the new vault")
+            .with_confirmation("Repeat the passphrase", "The passphrases don't match")
+    } else {
+        dialoguer::Password::new().with_prompt("Passphrase")
+    };
+    Ok(prompt.interact()?.into())
 }
