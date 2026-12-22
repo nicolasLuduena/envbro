@@ -1,16 +1,58 @@
-use crate::vault::{EnvFile, Expect, LostEntry, StoredEntry, UnlockedVault, Vault};
+use crate::env_file;
+use crate::escape::{escape, escape_json, escape_lines};
+use crate::info::{InfoChange, KeyInfo};
+use crate::name::Key;
+use crate::vault::{EnvFile, Expect, Keys, LostEntry, StoredEntry, UnlockedVault};
 use anyhow::{bail, Context, Result};
 use console::Style;
-use dialoguer::{theme::ColorfulTheme, Confirm};
+use dialoguer::{theme::ColorfulTheme, Confirm, Input, Password};
+use jiff::civil::Date;
+use serde::Serialize;
 use similar::{ChangeTag, TextDiff};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs;
+use std::io::{ErrorKind, IsTerminal, Read, Write};
 use std::path::Path;
 use tracing::{info, warn};
+use zeroize::Zeroizing;
+
+/// About as long as an environment variable can be on Linux.
+const MAX_VALUE_LEN: usize = 128 * 1024;
 
 pub struct RegisterArgs<'a> {
     pub project: &'a str,
     pub env: &'a str,
+    /// By key.
+    pub descriptions: BTreeMap<Key, String>,
     pub force: bool,
+}
+
+pub struct AddArgs<'a> {
+    pub project: &'a str,
+    pub env: &'a str,
+    pub key: &'a Key,
+    pub info: InfoChange,
+    pub force: bool,
+}
+
+pub struct DescribeArgs<'a> {
+    pub project: &'a str,
+    pub env: &'a str,
+    pub key: &'a Key,
+    pub info: InfoChange,
+}
+
+pub struct FindArgs<'a> {
+    pub words: &'a [String],
+    pub json: bool,
+}
+
+pub struct RunArgs<'a> {
+    pub project: &'a str,
+    pub env: &'a str,
+    pub command: &'a [OsString],
 }
 
 pub struct SetArgs<'a> {
@@ -49,31 +91,71 @@ pub fn read_env_file(path: &Path) -> Result<EnvFile> {
     Ok(EnvFile { filename, content })
 }
 
-pub fn register(args: RegisterArgs<'_>, new: &EnvFile, vault: &UnlockedVault) -> Result<()> {
-    let stored = match vault.get(args.project, args.env) {
+/// Without a `vault` there is none yet. `create` makes one, once nothing else can go wrong.
+pub fn register(
+    args: RegisterArgs<'_>,
+    new: &EnvFile,
+    vault: Option<UnlockedVault>,
+    create: impl FnOnce() -> Result<UnlockedVault>,
+) -> Result<()> {
+    let RegisterArgs { project, env, .. } = args;
+    let variables = env_file::parse(new.text()?)?;
+    let keys: BTreeSet<&Key> = variables.iter().map(|v| &v.key).collect();
+    if let Some(key) = args.descriptions.keys().find(|key| !keys.contains(key)) {
+        bail!("--describe is given for {key}, which is not a key in the file");
+    }
+
+    let stored = match vault.as_ref().map(|vault| vault.get(project, env)) {
         // Any other error may pass, and the stored env would still be there.
-        Err(e) if e.is::<LostEntry>() => {
+        Some(Err(e)) if e.is::<LostEntry>() => {
             if !args.force {
                 return Err(e.context("Can't show what would change (--force replaces it anyway)"));
             }
             warn!("Can't show what changes: {e:#}");
             None
         }
-        stored => stored?,
+        Some(stored) => stored?,
+        None => None,
     };
     if let Some(StoredEntry { file: old, .. }) = &stored {
-        if old.content != new.content {
+        if old.content != new.content && !args.force {
+            if !can_ask() {
+                bail!("{project}/{env} is stored with other content (--force replaces it)");
+            }
             println!("What you have stored now vs What will be stored if you continue:");
-            print_diff(&text(old)?, &text(new)?);
-
-            if !args.force
-                && !Confirm::with_theme(&ColorfulTheme::default())
-                    .with_prompt("Are you sure you want to change the stored env?")
-                    .interact()?
-            {
+            print_diff(old.text()?, new.text()?);
+            if !confirm("Are you sure you want to change the stored env?")? {
                 return Ok(());
             }
         }
+    }
+
+    let known = match &vault {
+        Some(vault) => vault.keys(project, env)?.unwrap_or_default(),
+        None => Keys::new(),
+    };
+    let mut descriptions = args.descriptions;
+    if can_ask() {
+        for key in &keys {
+            if !known.contains_key(*key) && !descriptions.contains_key(*key) {
+                descriptions.insert((*key).clone(), ask_description(key, "")?);
+            }
+        }
+    }
+    let undescribed: Vec<_> = keys
+        .iter()
+        .filter(|key| match descriptions.get(**key) {
+            Some(description) => description.trim().is_empty(),
+            None => !known.contains_key(**key),
+        })
+        .map(|key| key.to_string())
+        .collect();
+    if !undescribed.is_empty() {
+        bail!(
+            "Nothing was stored, because these keys need a description of what they are for: {}. \
+             Add --describe KEY=TEXT for each of them",
+            undescribed.join(", ")
+        );
     }
 
     let expect = match &stored {
@@ -81,33 +163,256 @@ pub fn register(args: RegisterArgs<'_>, new: &EnvFile, vault: &UnlockedVault) ->
         Some(shown) => Expect::Entry(&shown.id),
         None => Expect::Nothing,
     };
-    vault.put(args.project, args.env, new, expect)?;
-    info!(
-        "Environment {}/{} registered successfully",
-        args.project, args.env
-    );
+    let changes = descriptions.into_iter().map(|(key, description)| {
+        let description = Some(description);
+        let change = InfoChange {
+            description,
+            ..Default::default()
+        };
+        (key, change)
+    });
+    vault
+        .map_or_else(create, Ok)?
+        .put(project, env, new, &changes.collect(), expect)?;
+    info!("Environment {project}/{env} registered successfully");
 
     Ok(())
+}
+
+/// Adds one key. `vault` and `create` are as in [`register`].
+pub fn add(
+    args: AddArgs<'_>,
+    vault: Option<UnlockedVault>,
+    create: impl FnOnce() -> Result<UnlockedVault>,
+) -> Result<()> {
+    let AddArgs {
+        project, env, key, ..
+    } = args;
+    let mut known = match &vault {
+        Some(vault) => vault.keys(project, env)?.unwrap_or_default(),
+        None => Keys::new(),
+    };
+    let old = known.remove(key);
+    if old.is_some() && !args.force {
+        if !can_ask() {
+            bail!("{project}/{env} already has a value for {key} (--force replaces it)");
+        }
+        if !confirm(&format!(
+            "{project}/{env} already has a value for {key}. Replace it?"
+        ))? {
+            return Ok(());
+        }
+    }
+
+    let replace = args.force || old.is_some();
+    let mut info = args.info;
+    let old = old.as_ref().and_then(Option::as_ref);
+    if can_ask() && (info.description.is_none() || !args.force) {
+        // An agent may have suggested it for the person to confirm.
+        let suggested = info.description.as_ref();
+        let suggested = suggested.or(old.map(|old| &old.description));
+        let suggested = suggested.map(String::as_str).unwrap_or_default();
+        info.description = Some(ask_description(key, suggested)?);
+    }
+    check_description(key, &info, old)?;
+    let value = read_value(key)?;
+    vault
+        .map_or_else(create, Ok)?
+        .put_key(project, env, key, &value, info, replace)?;
+    info!("Added {key} to {project}/{env}");
+
+    Ok(())
+}
+
+pub fn describe(args: DescribeArgs<'_>, vault: &UnlockedVault) -> Result<()> {
+    let DescribeArgs {
+        project, env, key, ..
+    } = args;
+    let mut known = vault.keys(project, env)?.context("Environment not found")?;
+    let old = known
+        .remove(key)
+        .with_context(|| format!("{project}/{env} has no key {key}"))?;
+
+    let mut info = args.info;
+    let old = old.as_ref();
+    if can_ask() && info.is_empty() {
+        let suggested = old.map(|old| old.description.as_str()).unwrap_or_default();
+        info.description = Some(ask_description(key, suggested)?);
+    }
+    if info.is_empty() {
+        bail!("Nothing to change. Say what {key} is for with --description TEXT");
+    }
+    check_description(key, &info, old)?;
+    vault.describe(project, env, key, &info)?;
+    info!("Described {key} in {project}/{env}");
+
+    Ok(())
+}
+
+/// A key that `find` found.
+#[derive(Serialize)]
+struct Match<'a> {
+    secret: String,
+    key: &'a Key,
+    description: Option<&'a str>,
+    account: Option<&'a str>,
+    access: Option<&'a str>,
+    applies_to: Option<&'a str>,
+    expires: Option<Date>,
+    tags: &'a [String],
+}
+
+/// Prints the keys that any of the words applies to, starting with those that most apply to.
+pub fn find(args: FindArgs<'_>, vault: Option<&UnlockedVault>) -> Result<()> {
+    let words: Vec<_> = args.words.iter().map(|w| w.to_lowercase()).collect();
+    let projects = list_all(vault)?;
+    let mut found = vec![];
+    for (project, envs) in &projects {
+        for (env, keys) in envs {
+            for (key, info) in keys {
+                let secret = format!("{project}/{env}");
+                let text = searchable_text(&secret, key, info.as_ref());
+                let score = words.iter().filter(|word| text.contains(*word)).count();
+                if score > 0 || words.is_empty() {
+                    found.push((score, secret, key, info.as_ref()));
+                }
+            }
+        }
+    }
+    found.sort_by_key(|(score, ..)| Reverse(*score));
+
+    let text = if args.json {
+        let matches: Vec<_> = found
+            .iter()
+            .map(|(_, secret, key, info)| Match {
+                secret: secret.clone(),
+                key,
+                description: info.map(|info| info.description.as_str()),
+                account: info.and_then(|info| info.account.as_deref()),
+                access: info.and_then(|info| info.access.as_deref()),
+                applies_to: info.and_then(|info| info.applies_to.as_deref()),
+                expires: info.and_then(|info| info.expires),
+                tags: info.map(|info| info.tags.as_slice()).unwrap_or_default(),
+            })
+            .collect();
+        escape_json(&serde_json::to_string_pretty(&matches)?) + "\n"
+    } else {
+        let keys = found.iter();
+        let keys: Vec<_> = keys
+            .map(|(_, s, key, info)| key_text(s, key, *info))
+            .collect();
+        keys.join("\n")
+    };
+    match std::io::stdout().write_all(text.as_bytes()) {
+        // As in `envbro find | head`.
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => {}
+        printed => printed?,
+    }
+    if found.is_empty() {
+        eprintln!("No keys found");
+    }
+    for (_, secret, key, info) in &found {
+        warn_about_expiry(secret, key, *info);
+    }
+
+    Ok(())
+}
+
+fn searchable_text(secret: &str, key: &Key, info: Option<&KeyInfo>) -> String {
+    let mut parts = vec![secret, key];
+    if let Some(info) = info {
+        parts.push(&info.description);
+        let optional = [&info.account, &info.access, &info.applies_to];
+        parts.extend(optional.into_iter().flatten().map(String::as_str));
+        parts.extend(info.tags.iter().map(String::as_str));
+    }
+    parts.join("\n").to_lowercase()
+}
+
+fn key_text(secret: &str, key: &Key, info: Option<&KeyInfo>) -> String {
+    // Only envbro puts more than one space in a row, so that no text can pass for another field.
+    let clean = |text: &str| {
+        let words: Vec<_> = text.split_whitespace().map(escape).collect();
+        words.join(" ")
+    };
+    let mut text = format!("{}   {}\n", escape(secret), escape(key));
+    let Some(info) = info else {
+        return text + "  (no description yet)\n";
+    };
+    let field = |name: &str, text: Option<&String>| text.map(|t| format!("{name}: {}", clean(t)));
+    let tags = (!info.tags.is_empty()).then(|| info.tags.join(", "));
+    let lines = [
+        vec![
+            field("account", info.account.as_ref()),
+            field("access", info.access.as_ref()),
+            field("where", info.applies_to.as_ref()),
+        ],
+        vec![
+            field("for", Some(&info.description)),
+            info.expires.map(|date| format!("expires: {date}")),
+            field("tags", tags.as_ref()),
+        ],
+    ];
+    for fields in lines {
+        let fields: Vec<_> = fields.into_iter().flatten().collect();
+        if !fields.is_empty() {
+            text += &format!("  {}\n", fields.join("   "));
+        }
+    }
+    text
+}
+
+fn warn_about_expiry(secret: &str, key: &Key, info: Option<&KeyInfo>) {
+    if let Some(warning) = info.and_then(KeyInfo::expiry_warning) {
+        // Not a log message, which RUST_LOG could hide.
+        eprintln!("Warning: {} in {} {warning}", escape(key), escape(secret));
+    }
+}
+
+/// Returns the exit code of the command.
+#[cfg(unix)]
+pub fn run(args: RunArgs<'_>, vault: UnlockedVault) -> Result<u8> {
+    let RunArgs { project, env, .. } = args;
+    let secret = format!("{project}/{env}");
+    let file = get_existing(&vault, project, env)?.file;
+    for (key, info) in vault.keys(project, env)?.unwrap_or_default() {
+        warn_about_expiry(&secret, &key, info.as_ref());
+    }
+    // The command may run for days, and doesn't need the vault's key for that.
+    drop(vault);
+    let variables = env_file::parse(file.text()?)
+        .with_context(|| format!("Can't use {secret} as environment variables"))?;
+    let variables: Vec<_> = variables
+        .into_iter()
+        .map(|v| (v.key.to_string(), v.value))
+        .collect();
+    crate::run::run(args.command, &variables)
+}
+
+#[cfg(not(unix))]
+pub fn run(_: RunArgs<'_>, _: UnlockedVault) -> Result<u8> {
+    bail!("envbro run doesn't work on this system yet")
 }
 
 pub fn set_env(args: SetArgs<'_>, vault: &UnlockedVault) -> Result<()> {
     let stored = get_existing(vault, args.project, args.env)?.file;
     let target_file_path = std::env::current_dir()?.join(&stored.filename);
-    let new_content = text(&stored)?;
+    let new_content = stored.text()?;
 
     if target_file_path.exists() {
         let old_content =
             fs::read_to_string(&target_file_path).context("Failed to read existing local file")?;
 
-        if old_content != new_content {
+        if old_content != new_content && !args.force {
+            if !can_ask() {
+                bail!(
+                    "{} is already here with other content (--force replaces it)",
+                    escape(&stored.filename)
+                );
+            }
             println!("What you have now vs What you will have if you continue:");
-            print_diff(&old_content, &new_content);
-
-            if !args.force
-                && !Confirm::with_theme(&ColorfulTheme::default())
-                    .with_prompt("Are you sure you want to change the env you have right now?")
-                    .interact()?
-            {
+            print_diff(&old_content, new_content);
+            if !confirm("Are you sure you want to change the env you have right now?")? {
                 return Ok(());
             }
         }
@@ -130,7 +435,7 @@ pub fn set_env(args: SetArgs<'_>, vault: &UnlockedVault) -> Result<()> {
     #[cfg(not(unix))]
     fs::write(&target_file_path, new_content.as_bytes())
         .context("Failed to write target env file")?;
-    info!("{} set to {}", args.env, stored.filename);
+    info!("{} set to {}", args.env, escape(&stored.filename));
 
     Ok(())
 }
@@ -141,19 +446,14 @@ pub fn remove(args: RmArgs<'_>, vault: &UnlockedVault) -> Result<()> {
         None
     } else {
         let stored = get_existing(vault, args.project, args.env)?;
-        if !Confirm::with_theme(&ColorfulTheme::default())
-            .with_prompt(format!(
-                "Are you sure you want to remove this?:\n\n{}",
-                String::from_utf8_lossy(&stored.file.content)
-            ))
-            .interact()?
-        {
-            return Ok(());
+        if !can_ask() {
+            bail!("Removing needs --force without a terminal");
         }
-
-        if !Confirm::with_theme(&ColorfulTheme::default())
-            .with_prompt("Are you sure? (Final confirmation)")
-            .interact()?
+        let content = String::from_utf8_lossy(&stored.file.content);
+        if !confirm(&format!(
+            "Are you sure you want to remove this?:\n\n{}",
+            escape_lines(&content)
+        ))? || !confirm("Are you sure? (Final confirmation)")?
         {
             return Ok(());
         }
@@ -167,8 +467,8 @@ pub fn remove(args: RmArgs<'_>, vault: &UnlockedVault) -> Result<()> {
     Ok(())
 }
 
-pub fn list(args: ListArgs<'_>, vault: &Vault) -> Result<()> {
-    let projects = vault.list()?;
+pub fn list(args: ListArgs<'_>, vault: Option<&UnlockedVault>) -> Result<()> {
+    let projects = list_all(vault)?;
     if let Some(p) = args.project {
         println!("{}", p);
         match projects.get(p) {
@@ -179,7 +479,7 @@ pub fn list(args: ListArgs<'_>, vault: &Vault) -> Result<()> {
         println!("No projects found.");
     } else {
         for (p, envs) in &projects {
-            println!("{}", p);
+            println!("{}", escape(p));
             print_envs(envs);
         }
     }
@@ -187,25 +487,108 @@ pub fn list(args: ListArgs<'_>, vault: &Vault) -> Result<()> {
     Ok(())
 }
 
-pub fn show(args: ShowArgs<'_>, vault: &UnlockedVault) -> Result<()> {
-    let stored = get_existing(vault, args.project, args.env)?.file;
-    println!("{}", String::from_utf8_lossy(&stored.content));
+/// Asks for the vault only if it may show something.
+pub fn show(args: ShowArgs<'_>, unlock: impl FnOnce() -> Result<UnlockedVault>) -> Result<()> {
+    if !at_terminal() {
+        bail!(
+            "envbro show prints secrets, so it only works at a terminal. \
+             To use them in a command: envbro run {}/{} -- <command>",
+            args.project,
+            args.env
+        );
+    }
+    let stored = get_existing(&unlock()?, args.project, args.env)?.file;
+    println!(
+        "{}",
+        escape_lines(&String::from_utf8_lossy(&stored.content))
+    );
 
     Ok(())
+}
+
+/// Without a vault there is nothing in it.
+fn list_all(vault: Option<&UnlockedVault>) -> Result<BTreeMap<String, BTreeMap<String, Keys>>> {
+    vault.map_or_else(|| Ok(BTreeMap::new()), UnlockedVault::list)
 }
 
 fn get_existing(vault: &UnlockedVault, project: &str, env: &str) -> Result<StoredEntry> {
     vault.get(project, env)?.context("Environment not found")
 }
 
-fn text(file: &EnvFile) -> Result<String> {
-    String::from_utf8(file.content.clone()).context("Env file is not valid UTF-8")
+fn print_envs(envs: &BTreeMap<String, Keys>) {
+    for env in envs.keys() {
+        println!("  {}", escape(env));
+    }
 }
 
-fn print_envs(envs: &[String]) {
-    for env in envs {
-        println!("  {}", env);
+/// Whether a person sees what is printed. Values are for nobody else.
+fn at_terminal() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+fn can_ask() -> bool {
+    at_terminal() && std::io::stderr().is_terminal()
+}
+
+fn confirm(question: &str) -> Result<bool> {
+    Ok(Confirm::with_theme(&ColorfulTheme::default())
+        .with_prompt(question)
+        // What comes next may be another question.
+        .report(false)
+        .interact()?)
+}
+
+/// Fails if that leaves the key without a description.
+fn check_description(key: &Key, change: &InfoChange, old: Option<&KeyInfo>) -> Result<()> {
+    let info = change.apply(old).map(|_| ());
+    info.with_context(|| format!("Say what {key} is for with --description TEXT"))
+}
+
+/// The person can take the suggestion as it is or change it.
+fn ask_description(key: &Key, suggested: &str) -> Result<String> {
+    let description: String = Input::with_theme(&ColorfulTheme::default())
+        .with_prompt(format!("What is {key} for?"))
+        .with_initial_text(escape(suggested))
+        .validate_with(|text: &String| {
+            if text.trim().is_empty() {
+                return Err("Say what the key is for, so that it can be found");
+            }
+            Ok(())
+        })
+        .interact_text()?;
+    Ok(description)
+}
+
+/// Asks for the value, or takes what is piped in, up to a line break at the end.
+fn read_value(key: &Key) -> Result<Zeroizing<String>> {
+    let stdin = std::io::stdin();
+    let mut value = if stdin.is_terminal() {
+        let prompt = Password::new().with_prompt(format!("Value of {key}"));
+        Zeroizing::new(prompt.interact()?)
+    } else {
+        // Room for all of it, because moving it would leave a copy in memory.
+        let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_VALUE_LEN + 1));
+        let limit = MAX_VALUE_LEN as u64 + 1;
+        stdin.lock().take(limit).read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_VALUE_LEN {
+            bail!("The value is longer than {MAX_VALUE_LEN} bytes, the most a key can have");
+        }
+        let text = std::str::from_utf8(&bytes).ok();
+        Zeroizing::new(text.context("The value is not valid UTF-8")?.to_owned())
+    };
+    if value.ends_with('\n') {
+        value.pop();
+        if value.ends_with('\r') {
+            value.pop();
+        }
     }
+    if value.is_empty() {
+        bail!("The value is empty. Give it on stdin");
+    }
+    if value.contains('\0') {
+        bail!("The value has a NUL character, which no environment variable can hold");
+    }
+    Ok(value)
 }
 
 // Helper to show diff
@@ -217,6 +600,7 @@ fn print_diff(old: &str, new: &str) {
             ChangeTag::Insert => ("+", Style::new().green()),
             ChangeTag::Equal => (" ", Style::new().dim()),
         };
-        print!("{}{}", style.apply_to(sign).bold(), style.apply_to(change));
+        let line = escape_lines(&change.to_string_lossy());
+        print!("{}{}", style.apply_to(sign).bold(), style.apply_to(line));
     }
 }

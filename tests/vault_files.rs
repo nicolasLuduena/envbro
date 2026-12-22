@@ -2,8 +2,11 @@
 
 mod support;
 
+use envbro::info::InfoChange;
+use envbro::name::Key;
 use envbro::vault::{EnvFile, Expect, UnlockedVault, Vault};
 use secrecy::SecretString;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use support::{files, snapshot, text, Sandbox, PASS, WRONG};
@@ -13,6 +16,14 @@ fn env_file(content: &str) -> EnvFile {
         filename: ".env".into(),
         content: content.into(),
     }
+}
+
+fn described(key: &str) -> BTreeMap<Key, InfoChange> {
+    let info = InfoChange {
+        description: Some("for tests".into()),
+        ..Default::default()
+    };
+    BTreeMap::from([(key.parse().unwrap(), info)])
 }
 
 fn unlocked(root: &Path) -> UnlockedVault {
@@ -34,11 +45,23 @@ fn an_entry_under_another_name_does_not_open() {
     let dir = tempfile::tempdir().unwrap();
     let vault = unlocked(dir.path());
     vault
-        .put("web", "dev", &env_file("DB=dev"), Expect::Nothing)
+        .put(
+            "web",
+            "dev",
+            &env_file("DB=dev"),
+            &described("DB"),
+            Expect::Nothing,
+        )
         .unwrap();
     let dev = entry_file(dir.path(), &[]);
     vault
-        .put("web", "prod", &env_file("DB=prod"), Expect::Nothing)
+        .put(
+            "web",
+            "prod",
+            &env_file("DB=prod"),
+            &described("DB"),
+            Expect::Nothing,
+        )
         .unwrap();
     let prod = entry_file(dir.path(), std::slice::from_ref(&dev));
 
@@ -46,14 +69,6 @@ fn an_entry_under_another_name_does_not_open() {
     assert!(vault.get("web", "prod").is_err());
     let stored = vault.get("web", "dev").unwrap().unwrap();
     assert_eq!(stored.file, env_file("DB=dev"));
-
-    // Nor can the filename, which says where `set` writes, be changed.
-    let index = dir.path().join("vault.json");
-    let changed = fs::read_to_string(&index)
-        .unwrap()
-        .replace("\".env\"", "\"../.bashrc\"");
-    fs::write(&index, changed).unwrap();
-    assert!(vault.get("web", "dev").is_err());
 }
 
 #[test]
@@ -62,7 +77,7 @@ fn a_damaged_entry_can_still_be_removed() {
     sb.register("web", "dev", "A=1");
     fs::write(entry_file(&sb.vault(), &[]), "garbage").unwrap();
 
-    let out = sb.run(PASS, &["show", "web", "dev"]);
+    let out = sb.run(PASS, &["set", "web", "dev"]);
     assert!(!out.status.success());
     assert!(text(&out).contains("web/dev is damaged"), "{out:?}");
 
@@ -88,7 +103,7 @@ fn entries_without_vault_json_are_never_overwritten() {
 #[test]
 fn a_vault_of_a_newer_envbro_is_left_alone() {
     let sb = Sandbox::new();
-    fs::write(sb.vault().join("vault.json"), r#"{"version":2,"new":[]}"#).unwrap();
+    fs::write(sb.vault().join("vault.json"), r#"{"version":3,"new":[]}"#).unwrap();
     let before = snapshot(&sb.vault());
 
     let out = sb.register_out(PASS, "web", "dev", "A=1");
@@ -144,7 +159,13 @@ fn only_the_owner_can_read_the_vault() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("vault");
     unlocked(&root)
-        .put("web", "dev", &env_file("A=1"), Expect::Nothing)
+        .put(
+            "web",
+            "dev",
+            &env_file("A=1"),
+            &described("A"),
+            Expect::Nothing,
+        )
         .unwrap();
 
     let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;

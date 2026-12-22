@@ -65,23 +65,9 @@ fn extreme_argon2_costs_are_refused() {
         let sb = Sandbox::new();
         sb.register("web", "dev", "A=1");
         edit(&sb, |json| json["key"]["argon2id"][cost] = value.into());
-        let out = capped(&sb, &["show", "web", "dev"]);
+        let out = capped(&sb, &["run", "web/dev", "--", "true"]);
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         assert!(text(&out).contains("Argon2"), "{out:?}");
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn an_entry_id_cannot_be_a_path() {
-    let sb = Sandbox::new();
-    sb.register("web", "dev", "A=1");
-    let outside = sb.source("elsewhere");
-    for id in [&outside, "../lock", "", "ABCDEFABCDEFABCDEFABCDEFABCDEFAB"] {
-        edit(&sb, |json| json["projects"]["web"]["dev"]["id"] = id.into());
-        let out = capped(&sb, &["show", "web", "dev"]);
-        assert!(!out.status.success());
-        assert!(text(&out).contains("vault.json is damaged"), "{out:?}");
     }
 }
 
@@ -167,7 +153,7 @@ mod unix {
             };
             fs::remove_file(&path).unwrap();
             mkfifo(&path);
-            let out = capped(&sb, &["show", "web", "dev"]);
+            let out = capped(&sb, &["run", "web/dev", "--", "true"]);
             assert_eq!(out.status.code(), Some(1), "{name}: {out:?}");
             assert!(text(&out).contains("not a regular file"), "{name}: {out:?}");
         }
@@ -182,5 +168,44 @@ mod unix {
         symlink(outside.path().join("new"), sb.vault().join("lock")).unwrap();
         assert!(!sb.register_out(PASS, "web", "new", "B=2").status.success());
         assert!(files(outside.path()).is_empty());
+    }
+}
+
+/// The index says which file holds which entry, and what the keys are for.
+#[test]
+fn a_changed_index_does_not_open() {
+    let sb = Sandbox::new();
+    sb.register("web", "dev", "A=1");
+    edit(&sb, |json| {
+        let index = json["index"].as_str().unwrap();
+        let last = if index.ends_with('0') { "1" } else { "0" };
+        json["index"] = format!("{}{last}", &index[..index.len() - 1]).into();
+    });
+    let out = sb.list();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(text(&out).contains("vault.json is damaged"), "{out:?}");
+}
+
+/// In a version 1 vault anybody can change names and ids.
+#[cfg(unix)]
+#[test]
+fn changed_names_and_ids_in_an_old_vault_open_nothing() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vault-v1");
+    let sb = Sandbox::new();
+    support::copy_dir(&fixture, &sb.vault());
+    edit(&sb, |json| {
+        json["projects"]["web"]["dev"]["filename"] = "../.bashrc".into();
+    });
+    let out = sb.read(PASS, "web", "dev").unwrap_err();
+    assert!(text(&out).contains("damaged"), "{out:?}");
+
+    let outside = sb.source("elsewhere");
+    for id in [&outside, "../lock", "", "ABCDEFABCDEFABCDEFABCDEFABCDEFAB"] {
+        let sb = Sandbox::new();
+        support::copy_dir(&fixture, &sb.vault());
+        edit(&sb, |json| json["projects"]["web"]["dev"]["id"] = id.into());
+        let out = capped(&sb, &["run", "web/dev", "--", "true"]);
+        assert!(!out.status.success());
+        assert!(text(&out).contains("vault.json is damaged"), "{out:?}");
     }
 }

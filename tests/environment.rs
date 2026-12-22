@@ -12,7 +12,15 @@ fn an_empty_envbro_root_means_the_default_folder() {
     let home = tempfile::tempdir().unwrap();
     let path = sb.source("A=1");
     let out = assert_cmd::Command::new(support::BIN)
-        .args(["register", "web", "dev", "--path", &path])
+        .args([
+            "register",
+            "web",
+            "dev",
+            "--path",
+            &path,
+            "--describe",
+            "A=x",
+        ])
         .current_dir(cwd.path())
         .envs(sb.envs(PASS))
         .env("HOME", home.path())
@@ -30,8 +38,16 @@ fn log_settings_do_not_hide_an_old_vault() {
     fs::create_dir(sb.vault().join("iroh-data")).unwrap();
     let path = sb.source("A=1");
     for args in [
-        &["register", "web", "dev", "--path", &path][..],
-        &["show", "web", "dev"],
+        &[
+            "register",
+            "web",
+            "dev",
+            "--path",
+            &path,
+            "--describe",
+            "A=x",
+        ][..],
+        &["list"],
     ] {
         let out = assert_cmd::Command::new(support::BIN)
             .args(args)
