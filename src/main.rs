@@ -152,7 +152,8 @@ fn parse_args() -> Cli {
     Cli::try_parse().unwrap_or_else(|e| {
         // clap's errors quote the arguments as they are. At a terminal, escape codes in them would
         // work, so the error to show is the one about the escaped arguments. It also gives away
-        // characters that are invisible or look like others.
+        // characters that are invisible or look like others. Only a short option such as `-é` is
+        // shown as `-\`, because clap reads those one character at a time.
         let escaped =
             std::env::args_os().map(|arg| arg.to_string_lossy().escape_default().to_string());
         Cli::try_parse_from(escaped)
