@@ -10,6 +10,8 @@ on:
     paths:
       - .github/workflows/release.yml
       - install.sh
+      - src/**
+      - tests/install*.rs
       - Cargo.toml
       - Cargo.lock
 
@@ -67,6 +69,22 @@ jobs:
           path: dist/envbro-${{ matrix.target }}
           if-no-files-found: error
 
+  test:
+    name: Test the installer on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, macos-26]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - run: cargo test --locked --test install --test install_local
+
   checksums:
     name: Checksums
     needs: build
@@ -118,7 +136,7 @@ jobs:
   publish:
     name: Publish
     if: github.event_name == 'push'
-    needs: install
+    needs: [install, test]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -132,6 +150,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          # The tag may have been moved to another commit while this one was building.
+          tagged=$(gh api "repos/$GH_REPO/commits/tags/$GITHUB_REF_NAME" --jq .sha)
+          if [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "::error::$GITHUB_REF_NAME now points to $tagged, these binaries are from $GITHUB_SHA"
+            exit 1
+          fi
           # A version such as v1.0.0-rc.1 must not become the latest release.
           case "$GITHUB_REF_NAME" in
             *-*) prerelease=true ;;
