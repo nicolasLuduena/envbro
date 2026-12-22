@@ -2,11 +2,13 @@
 //! `curl` with a script, to see what it is asked for and to answer without a server.
 #![cfg(unix)]
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
@@ -73,22 +75,23 @@ impl Sandbox {
         sandbox
     }
 
-    fn path(&self, path: &str) -> PathBuf {
+    fn path(&self, path: impl AsRef<Path>) -> PathBuf {
         self.root.path().join(path)
     }
 
     /// Copies in a child process, see `write_executable` in install.rs.
-    fn copy_envbro_to(&self, dir: &str) {
-        fs::create_dir_all(self.path(dir)).unwrap();
+    fn copy_envbro_to(&self, dir: impl AsRef<Path>) {
+        let dir = self.path(dir);
+        fs::create_dir_all(&dir).unwrap();
         Command::new("cp")
             .arg(env!("CARGO_BIN_EXE_envbro"))
-            .arg(self.path(dir).join("envbro"))
+            .arg(dir.join("envbro"))
             .assert()
             .success();
     }
 
     /// Records envbro as installed into `root` by Cargo.
-    fn track_with_cargo(&self, root: &str) {
+    fn track_with_cargo(&self, root: impl AsRef<Path>) {
         let records = concat!(
             "[v1]\n\"envbro ",
             env!("CARGO_PKG_VERSION"),
@@ -102,7 +105,7 @@ impl Sandbox {
     }
 
     /// Runs with a umask that would let everyone write to new files.
-    fn update_binary(&self, binary: &str, path: &str, vars: &[(&str, &str)]) -> Assert {
+    fn update_binary(&self, binary: impl AsRef<Path>, path: &str, vars: &[(&str, &str)]) -> Assert {
         Command::new("/bin/sh")
             .args(["-c", "umask 000; exec \"$1\" update", "sh"])
             .arg(self.path(binary))
@@ -271,7 +274,7 @@ fn assert_checksum_refused(hashes: &[&str]) {
     sandbox
         .update_with_fake_curl(&[])
         .failure()
-        .stderr(predicate::str::contains("checksum"))
+        .stderr(predicate::str::contains("no valid checksum"))
         .stderr(predicate::str::contains("\u{1b}").not());
 }
 
@@ -299,14 +302,54 @@ fn names_the_binary_that_went_missing_during_the_update() {
     assert!(!binary.exists());
 }
 
+/// The arguments that a shell passes to cargo for the command that envbro printed.
+fn printed_cargo_arguments(assert: Assert) -> Vec<String> {
+    let stdout = String::from_utf8(assert.success().get_output().stdout.clone()).unwrap();
+    let command = &stdout[stdout.find("cargo install").expect(&stdout)..];
+    let printed = Command::new("/bin/sh")
+        .args([
+            "-c",
+            &format!("cargo() {{ printf '%s\\n' \"$@\"; }}\n{command}"),
+        ])
+        .output()
+        .unwrap();
+    let printed = String::from_utf8(printed.stdout).unwrap();
+    printed.lines().map(str::to_string).collect()
+}
+
+fn assert_left_to_cargo(sandbox: &Sandbox, root: &str, path: &str, vars: &[(&str, &str)]) {
+    let binary = Path::new(root).join("bin/envbro");
+    let arguments = printed_cargo_arguments(sandbox.update_binary(binary, path, vars));
+    let root = fs::canonicalize(sandbox.path(root)).unwrap();
+    assert_eq!(
+        arguments,
+        ["install", "envbro", "--root", root.to_str().unwrap()]
+    );
+    assert_eq!(sandbox.curl_calls(), Vec::<String>::new());
+}
+
+/// Even for Cargo's default root, because its configuration can name another one to install into.
+/// Without `--root`, the command would then leave the running envbro as it is.
+#[test]
+fn the_cargo_command_always_names_the_root() {
+    for root in [".cargo", "it's mine"] {
+        let sandbox = Sandbox::new();
+        sandbox.copy_envbro_to(Path::new(root).join("bin"));
+        sandbox.track_with_cargo(root);
+        let stubs = sandbox.path("stubs");
+        assert_left_to_cargo(&sandbox, root, stubs.to_str().unwrap(), &[]);
+    }
+}
+
 /// Such as ~/.cargo/bin kept in a dotfiles repository. The running binary's real path then has no
 /// records next to it.
 #[test]
 fn a_cargo_install_behind_a_symlinked_bin_is_left_to_cargo() {
-    for (root, var) in [
-        (".cargo", None),
-        ("other", Some("CARGO_HOME")),
-        ("other", Some("CARGO_INSTALL_ROOT")),
+    for (root, var, in_path) in [
+        (".cargo", None, false),
+        ("other", Some("CARGO_HOME"), false),
+        ("other", Some("CARGO_INSTALL_ROOT"), false),
+        ("other", None, true),
     ] {
         let sandbox = Sandbox::new();
         sandbox.copy_envbro_to("dotfiles/bin");
@@ -319,45 +362,34 @@ fn a_cargo_install_behind_a_symlinked_bin_is_left_to_cargo() {
             .map(|var| (var, value.to_str().unwrap()))
             .into_iter()
             .collect();
-        let stubs = sandbox.path("stubs");
-        sandbox
-            .update_binary(
-                &format!("{root}/bin/envbro"),
-                stubs.to_str().unwrap(),
-                &vars,
-            )
-            .success()
-            .stdout(predicate::str::ends_with("cargo install envbro\n"));
-        assert_eq!(sandbox.curl_calls(), Vec::<String>::new());
+        let mut path = sandbox
+            .path("stubs")
+            .into_os_string()
+            .into_string()
+            .unwrap();
+        if in_path {
+            path += &format!(":{}", value.join("bin").display());
+        }
+        assert_left_to_cargo(&sandbox, root, &path, &vars);
     }
 }
 
-/// Without `--root`, the command would install a second envbro and leave this one as it is.
+/// A path that can't be printed as it is would be wrong, or could control the terminal.
 #[test]
-fn the_cargo_command_names_a_root_that_is_not_the_default() {
-    let sandbox = Sandbox::new();
-    let root = "it's mine";
-    sandbox.copy_envbro_to(&format!("{root}/bin"));
-    sandbox.track_with_cargo(root);
-    let output = sandbox
-        .update_binary(&format!("{root}/bin/envbro"), "/usr/bin:/bin", &[])
-        .success();
-    let stdout = String::from_utf8(output.get_output().stdout.clone()).unwrap();
-    let command = &stdout.trim_end()[stdout.find("cargo install").unwrap()..];
-
-    // What a shell makes of the printed command.
-    let printed = Command::new("/bin/sh")
-        .args([
-            "-c",
-            &format!("cargo() {{ printf '%s\\n' \"$@\"; }}\n{command}"),
-        ])
-        .output()
-        .unwrap();
-    let real_root = fs::canonicalize(sandbox.path(root)).unwrap();
-    assert_eq!(
-        String::from_utf8(printed.stdout).unwrap(),
-        format!("install\nenvbro\n--root\n{}\n", real_root.display())
-    );
+fn the_cargo_command_leaves_out_an_unprintable_root() {
+    let mut roots = vec![OsStr::from_bytes(b"\x1b[31mred")];
+    if cfg!(target_os = "linux") {
+        // macOS has no such names.
+        roots.push(OsStr::from_bytes(b"not-utf8-\xff"));
+    }
+    for root in roots {
+        let sandbox = Sandbox::new();
+        sandbox.copy_envbro_to(Path::new(root).join("bin"));
+        sandbox.track_with_cargo(root);
+        let binary = Path::new(root).join("bin/envbro");
+        let update = sandbox.update_binary(binary, "/usr/bin:/bin", &[]);
+        assert_eq!(printed_cargo_arguments(update), ["install", "envbro"]);
+    }
 }
 
 /// curl's own retries would wait as long as the server says, or exit as if nothing was wrong when

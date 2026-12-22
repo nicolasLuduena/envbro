@@ -18,12 +18,12 @@ const SUMS: &str = "SHA256SUMS";
 
 pub fn run() -> Result<()> {
     let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
-    let started = std::env::current_exe().context("could not find the envbro binary to update")?;
     // The real file, so that a symlink to it stays a symlink.
-    let binary = fs::canonicalize(&started)
-        .with_context(|| format!("could not find {}", started.display()))?;
+    let binary = std::env::current_exe()
+        .and_then(fs::canonicalize)
+        .context("could not find the envbro binary to update")?;
 
-    if let Some(command) = cargo_command(&started, &binary)? {
+    if let Some(command) = cargo_command(&binary)? {
         println!("envbro {current} was installed with Cargo. Update it with: {command}");
         return Ok(());
     }
@@ -67,39 +67,36 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
-/// The command that updates `binary` if `cargo install` put it there. `started` is the same file
-/// under the path it was started from, which can still have the symlinks that lead to it.
-fn cargo_command(started: &Path, binary: &Path) -> Result<Option<String>> {
-    // Where Cargo installs to, its first choice first.
-    let mut roots: Vec<PathBuf> = ["CARGO_INSTALL_ROOT", "CARGO_HOME"]
+/// The command that updates `binary` if `cargo install` put it into the `bin` of some root.
+fn cargo_command(binary: &Path) -> Result<Option<String>> {
+    // `binary` has no symlinks left in it. If a root's `bin` is one, only these other places can
+    // still lead to that root.
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let bins = std::env::split_paths(&path).filter(|dir| dir.is_absolute());
+    let roots = ["CARGO_INSTALL_ROOT", "CARGO_HOME"]
         .into_iter()
         .filter_map(std::env::var_os)
         .filter(|root| !root.is_empty())
         .map(PathBuf::from)
         .chain(dirs::home_dir().map(|home| home.join(".cargo")))
-        .collect();
-    let default_root = roots.first().cloned();
-    // Then where `--root` could have pointed to.
-    roots.extend(
-        [started, binary]
-            .into_iter()
-            .filter_map(|path| Some(path.parent()?.parent()?.to_path_buf())),
-    );
+        .chain(bins.filter_map(|bin| Some(bin.parent()?.to_path_buf())))
+        .chain(binary.ancestors().nth(2).map(Path::to_path_buf));
 
     let name = format!("envbro{}", std::env::consts::EXE_SUFFIX);
-    for root in &roots {
+    for root in roots {
         let installed = fs::canonicalize(root.join("bin").join(&name));
-        if !installed.is_ok_and(|installed| installed == binary) || !tracks_envbro(root)? {
+        if !installed.is_ok_and(|installed| installed == binary) || !tracks_envbro(&root)? {
             continue;
         }
-        let root = fs::canonicalize(root)?;
-        let is_default = default_root
-            .and_then(|default| fs::canonicalize(default).ok())
-            .is_some_and(|default| default == root);
         let mut command = "cargo install envbro".to_string();
-        if !is_default {
-            let quoted = root.display().to_string().replace('\'', r"'\''");
-            command += &format!(" --root '{quoted}'");
+        // Always with the root, because Cargo's configuration can set another default. Left out
+        // only if printing it would change it, or could control the terminal.
+        let root = fs::canonicalize(root)?;
+        if let Some(root) = root
+            .to_str()
+            .filter(|root| !root.contains(char::is_control))
+        {
+            command += &format!(" --root '{}'", root.replace('\'', r"'\''"));
         }
         return Ok(Some(command));
     }
