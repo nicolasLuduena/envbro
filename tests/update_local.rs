@@ -3,8 +3,12 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::PathBuf;
+use std::thread;
+use std::time::Duration;
 
 use assert_cmd::assert::Assert;
 use assert_cmd::Command;
@@ -107,6 +111,7 @@ impl Sandbox {
             .env("HOME", self.root.path())
             .env("TMPDIR", self.path("tmp"))
             .envs(vars.iter().copied())
+            .timeout(Duration::from_secs(60))
             .assert()
     }
 
@@ -209,12 +214,7 @@ fn every_request_gives_up_on_a_silent_server() {
     let calls = sandbox.curl_calls();
     assert_eq!(calls.len(), 3, "{calls:?}");
     for call in calls {
-        for option in [
-            "--connect-timeout",
-            "--speed-limit",
-            "--speed-time",
-            "--retry-max-time",
-        ] {
+        for option in ["--connect-timeout", "--speed-limit", "--speed-time"] {
             assert!(call.contains(option), "no {option}: {call}");
         }
     }
@@ -358,4 +358,26 @@ fn the_cargo_command_names_a_root_that_is_not_the_default() {
         String::from_utf8(printed.stdout).unwrap(),
         format!("install\nenvbro\n--root\n{}\n", real_root.display())
     );
+}
+
+/// curl's own retries would wait as long as the server says, or exit as if nothing was wrong when
+/// `--retry-max-time` forbids that. So this one uses the real curl.
+#[test]
+fn a_busy_server_is_an_error_right_away() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/releases", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(
+                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3600\r\nContent-Length: 0\r\n\
+                  Connection: close\r\n\r\n",
+            );
+        }
+    });
+    Sandbox::new()
+        .update("/usr/bin:/bin", &[("ENVBRO_RELEASES_URL", &url)])
+        .failure()
+        .stderr(predicate::str::contains("429"))
+        .stderr(predicate::str::contains("could not download"));
 }

@@ -162,7 +162,6 @@ fn curl(url: &str, configure: impl FnOnce(&mut Command) -> &mut Command) -> Resu
     let mut command = Command::new("curl");
     command
         .args(["-fsSL", "--globoff", "--proto-default", "https"])
-        .args(["--retry", "3", "--retry-max-time", "60"])
         // Give up on a server that stays below 1000 bytes per second for 30 seconds.
         .args(["--connect-timeout", "30"])
         .args(["--speed-limit", "1000", "--speed-time", "30"]);
