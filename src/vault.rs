@@ -160,6 +160,27 @@ impl std::fmt::Display for Replaced {
 
 impl std::error::Error for Replaced {}
 
+/// The error when the vault is from a newer envbro.
+#[derive(Debug)]
+pub struct Newer {
+    path: PathBuf,
+    version: u32,
+}
+
+impl std::fmt::Display for Newer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} has format version {}, but this envbro only knows versions up to \
+             {FORMAT_VERSION}. Try a newer envbro",
+            self.path.display(),
+            self.version
+        )
+    }
+}
+
+impl std::error::Error for Newer {}
+
 /// What has to be stored for a change to go ahead. Another process may have changed it since the
 /// user was shown something and asked to confirm.
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -316,11 +337,7 @@ impl Vault {
         let locked = match version {
             FORMAT_VERSION => serde_json::from_slice(&bytes).map(LockedVault::Current),
             1 => serde_json::from_slice(&bytes).map(LockedVault::V1),
-            _ => bail!(
-                "{} has format version {version}, but this envbro only knows versions up to \
-                 {FORMAT_VERSION}. Try a newer envbro",
-                path.display()
-            ),
+            _ => bail!(Newer { path, version }),
         };
         locked.map(Some).map_err(unreadable)
     }

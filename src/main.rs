@@ -250,7 +250,7 @@ fn main() -> Result<ExitCode> {
                 info,
                 force,
             },
-            open_if_exists(&vault, Purpose::Add(secret.clone(), key.clone()))?,
+            || open_if_exists(&vault, Purpose::Add(secret.clone(), key.clone())),
             || create(&vault),
         ),
         Commands::Describe { secret, key, info } => commands::describe(
@@ -260,7 +260,7 @@ fn main() -> Result<ExitCode> {
                 key: &key,
                 info,
             },
-            &open(&vault, Purpose::Describe(secret.clone(), key.clone()))?,
+            || open(&vault, Purpose::Describe(secret.clone(), key.clone())),
         ),
         Commands::Set {
             project,
@@ -291,13 +291,10 @@ fn main() -> Result<ExitCode> {
                     force,
                 },
                 &env_file,
-                open_if_exists(
-                    &vault,
-                    Purpose::Register {
-                        secret: secret(&project, &env),
-                        force,
-                    },
-                )?,
+                || {
+                    let secret = secret(&project, &env);
+                    open_if_exists(&vault, Purpose::Register { secret, force })
+                },
                 || create(&vault),
             )
         }
@@ -311,13 +308,10 @@ fn main() -> Result<ExitCode> {
                 env: &env,
                 force,
             },
-            &open(
-                &vault,
-                Purpose::Remove {
-                    secret: secret(&project, &env),
-                    force,
-                },
-            )?,
+            || {
+                let secret = secret(&project, &env);
+                open(&vault, Purpose::Remove { secret, force })
+            },
         ),
         Commands::List { project } => commands::list(
             commands::ListArgs {

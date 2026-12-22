@@ -5,8 +5,8 @@
 //! polkit, and then does no more than what the user has approved. Everything on the socket may come
 //! from an agent, so nothing there gives the key away or gets around the approval.
 //!
-//! It forgets the key by ending, on `envbro lock`, when the screen locks, before the machine sleeps
-//! and when it can no longer tell whether any of these happens.
+//! It forgets the key by ending: on `envbro lock`, when the screen locks, when the user logs out,
+//! before the machine sleeps and when logind, which tells about most of these, is gone.
 
 #[cfg(target_os = "linux")]
 mod approval;
@@ -37,8 +37,8 @@ pub use elsewhere::*;
 
 /// What a command says that can't open the vault, if the user has done the setup.
 pub const LOCKED: &str =
-    "The vault is locked, and ENVBRO_PASSPHRASE is not set. To unlock it, the \
-     user has to run `envbro unlock` in a terminal and type the passphrase";
+    "The vault is locked. To unlock it, the user has to run `envbro unlock` in \
+     a terminal and type the passphrase";
 
 /// A setting that the tests have in place of the real one. A release build has none of them: they
 /// would be a way around the approval.

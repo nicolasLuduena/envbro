@@ -1,75 +1,122 @@
 //! Notices when the vault has to be locked.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
+use rustix::event::{poll, PollFd, PollFlags};
+use rustix::io::Errno;
+use rustix::process::{pidfd_open, Pid, PidfdFlags};
 use std::collections::HashMap;
+use std::sync::mpsc::channel;
 use std::thread;
+use std::time::Duration;
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::{Dispatch, QueueHandle};
+use wayland_client::{Dispatch, EventQueue, QueueHandle};
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::message::Type;
-use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, Value};
+use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedValue, Value};
 use zbus::{MatchRule, Message};
 
 const LOGIND: &str = "org.freedesktop.login1";
 const MANAGER: &str = "org.freedesktop.login1.Manager";
 const SESSION: &str = "org.freedesktop.login1.Session";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+/// How long the compositor may take to say whether it tells about the lock screen.
+const ANSWER_WITHIN: Duration = Duration::from_secs(3);
 
-/// Calls `forget` once when logind says that the screen is locked, the session ends or the machine
-/// is about to sleep, and also when the bus is gone, because then nothing says so any more.
+/// Calls `forget` when the screen is locked, as far as logind knows, when the user logs out or the
+/// machine is about to sleep, and also when logind or the bus is gone, because then nothing says so
+/// any more.
 ///
 /// The machine doesn't sleep before the returned file is closed, or this process has ended. logind
 /// waits for that, but not for long: 5 seconds, if nobody has changed it.
-pub fn watch_logind(bus: &Connection, forget: impl FnOnce() + Send + 'static) -> Result<OwnedFd> {
+pub fn watch_logind(
+    bus: &Connection,
+    forget: impl FnOnce() + Clone + Send + 'static,
+) -> Result<OwnedFd> {
     let session = screen_session(bus)?;
-    let signals = MatchRule::builder()
+    let has_to_lock = {
+        let session = session.clone();
+        move |signal: &Message| has_to_lock(signal, &session)
+    };
+    let signals = MatchRule::builder().msg_type(Type::Signal).sender(LOGIND)?;
+    watch(bus, signals.build(), has_to_lock, forget.clone())?;
+    let restarts = MatchRule::builder()
         .msg_type(Type::Signal)
-        .sender(LOGIND)?
-        .build();
-    let signals = MessageIterator::for_match_rule(signals, bus, None)?;
+        .sender("org.freedesktop.DBus")?
+        .member("NameOwnerChanged")?
+        .arg(0, LOGIND)?;
+    watch(bus, restarts.build(), |_| true, forget.clone())?;
+
+    // From here on nothing can get lost, but the session may have ended before.
+    let known = || format!("Can't tell when the session {} ends", session.as_str());
+    let leader: u32 = get(bus, &session, SESSION, "Leader").with_context(known)?;
+    let leader = i32::try_from(leader).ok().and_then(Pid::from_raw);
+    let leader = pidfd_open(leader.with_context(known)?, PidfdFlags::empty());
+    let leader = leader.with_context(known)?;
+    let state: String = get(bus, &session, SESSION, "State").with_context(known)?;
+    ensure!(state != "closing", "The session is ending");
+    // This is how logind itself notices a logout. It says nothing about it before every process of
+    // the session has ended, which includes this one.
+    thread::spawn(move || {
+        while let Err(Errno::INTR) = poll(&mut [PollFd::new(&leader, PollFlags::IN)], None) {}
+        forget()
+    });
+
+    // If the machine is already about to sleep, logind refuses.
+    let inhibit = ("sleep", "envbro", "Forget the key of the vault", "delay");
+    let path = "/org/freedesktop/login1";
+    let reply = bus
+        .call_method(Some(LOGIND), path, Some(MANAGER), "Inhibit", &inhibit)
+        .context("logind doesn't let envbro lock the vault before the machine sleeps")?;
+    Ok(reply.body().deserialize()?)
+}
+
+/// Calls `forget` after the first of these signals that needs it, or when the bus is gone.
+fn watch(
+    bus: &Connection,
+    rule: MatchRule<'static>,
+    has_to_lock: impl Fn(&Message) -> bool + Send + 'static,
+    forget: impl FnOnce() + Send + 'static,
+) -> Result<()> {
+    let signals = MessageIterator::for_match_rule(rule, bus, None)?;
     thread::spawn(move || {
         for signal in signals {
             match signal {
-                Ok(signal) if !has_to_lock(&signal, &session) => {}
+                Ok(signal) if !has_to_lock(&signal) => {}
                 _ => break,
             }
         }
         forget()
     });
-    // After the signals are watched, so that none can get lost. If the machine is already about to
-    // sleep, logind refuses.
-    let inhibit = ("sleep", "envbro", "Forget the key of the vault", "delay");
-    let reply = bus
-        .call_method(
-            Some(LOGIND),
-            "/org/freedesktop/login1",
-            Some(MANAGER),
-            "Inhibit",
-            &inhibit,
-        )
-        .context("logind doesn't let envbro lock the vault before the machine sleeps")?;
-    Ok(reply.body().deserialize()?)
+    Ok(())
 }
 
 /// The user's session with the screen, which is where polkit asks.
 fn screen_session(bus: &Connection) -> Result<OwnedObjectPath> {
-    let ask = || -> zbus::Result<OwnedObjectPath> {
+    let ask = || -> Result<OwnedObjectPath> {
         let uid = rustix::process::getuid().as_raw();
         let path = "/org/freedesktop/login1";
         let user = bus.call_method(Some(LOGIND), path, Some(MANAGER), "GetUser", &uid)?;
         let user: OwnedObjectPath = user.body().deserialize()?;
-        let display = ("org.freedesktop.login1.User", "Display");
-        let reply = bus.call_method(Some(LOGIND), &user, Some(PROPERTIES), "Get", &display)?;
-        let body = reply.body();
-        let (_, path): (String, ObjectPath) = body.deserialize::<Value>()?.downcast()?;
-        Ok(path.into())
+        let display = get(bus, &user, "org.freedesktop.login1.User", "Display")?;
+        let (_, path): (String, OwnedObjectPath) = display;
+        Ok(path)
     };
     let session = ask().context("Can't ask logind for the session with the screen")?;
     if session.as_str() == "/" {
         bail!("There is no session with a screen, where you could approve requests. Without one, envbro needs ENVBRO_PASSPHRASE");
     }
     Ok(session)
+}
+
+/// A property of something that logind knows.
+fn get<T>(bus: &Connection, of: &OwnedObjectPath, interface: &str, name: &str) -> Result<T>
+where
+    T: TryFrom<OwnedValue, Error: std::error::Error + Send + Sync + 'static>,
+{
+    let which = (interface, name);
+    let reply = bus.call_method(Some(LOGIND), of, Some(PROPERTIES), "Get", &which)?;
+    Ok(reply.body().deserialize::<OwnedValue>()?.try_into()?)
 }
 
 fn has_to_lock(signal: &Message, session: &OwnedObjectPath) -> bool {
@@ -112,29 +159,43 @@ struct Screen<F: FnOnce()> {
     forget: Option<F>,
 }
 
-/// Calls `forget` once when the compositor locks the screen, or is gone. Fails if there is none, or
-/// if it doesn't tell. Only Hyprland does.
+/// Calls `forget` once when the compositor locks the screen, or is gone. Returns whether there is
+/// one that tells when it locks the screen. Only Hyprland does.
 ///
 /// logind knows nothing about a lock screen that only talks to the compositor, as Omarchy's does.
-pub fn watch_compositor(forget: impl FnOnce() + Send + 'static) -> Result<()> {
-    let compositor = wayland_client::Connection::connect_to_env()?;
-    let (globals, mut events) = registry_queue_init::<Screen<_>>(&compositor)?;
-    let queue = events.handle();
-    let notifier: HyprlandLockNotifierV1 = globals.bind(&queue, 1..=1, ())?;
-    notifier.get_lock_notification(&queue, ());
-    let mut screen = Screen {
-        forget: Some(forget),
-    };
-    // If the screen is locked now, this already says so.
-    events.roundtrip(&mut screen)?;
+pub fn watch_compositor(forget: impl FnOnce() + Send + 'static) -> bool {
+    let (sender, tells) = channel();
+    // It may never answer, so that is up to the thread as well.
     thread::spawn(move || {
+        let mut screen = Screen {
+            forget: Some(forget),
+        };
+        let Ok((mut events, tells)) = ask_compositor(&mut screen) else {
+            return;
+        };
+        let _ = sender.send(tells);
         while screen.forget.is_some() {
             if events.blocking_dispatch(&mut screen).is_err() {
                 screen.lock();
             }
         }
     });
-    Ok(())
+    tells.recv_timeout(ANSWER_WITHIN).unwrap_or(false)
+}
+
+fn ask_compositor<F: FnOnce() + 'static>(
+    screen: &mut Screen<F>,
+) -> Result<(EventQueue<Screen<F>>, bool)> {
+    let compositor = wayland_client::Connection::connect_to_env()?;
+    let (globals, mut events) = registry_queue_init::<Screen<F>>(&compositor)?;
+    let queue = events.handle();
+    let notifier = globals.bind::<HyprlandLockNotifierV1, _, _>(&queue, 1..=1, ());
+    if let Ok(notifier) = &notifier {
+        notifier.get_lock_notification(&queue, ());
+        // If the screen is locked now, this already says so.
+        events.roundtrip(screen)?;
+    }
+    Ok((events, notifier.is_ok()))
 }
 
 impl<F: FnOnce()> Screen<F> {

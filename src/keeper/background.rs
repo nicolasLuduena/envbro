@@ -1,26 +1,25 @@
 //! The background process: holds the key, and serves other envbro processes.
 
-use super::approval::{connect_to_bus, Approvals};
-use super::wire::{peer, receive, receive_line, runtime_dir, send, socket_path};
-use super::wire::{Access, Failure, Reply, Request, PROTOCOL};
+use super::approval::{connect_to_bus, Approvals, Stored};
+use super::wire::{peer, receive, receive_line, runtime_dir, send, socket_path, Until};
+use super::wire::{Access, Failure, Reply, Request, MAX_MESSAGE, MAX_REQUEST, PROTOCOL};
 use super::{events, memory};
 use crate::access::{Purpose, Step};
-use crate::vault::{Replaced, UnlockedVault, Vault};
+use crate::vault::{Expect, Newer, Replaced, UnlockedVault, Vault};
 use anyhow::{anyhow, bail, Context, Result};
 use rustix::event::{poll, PollFd, PollFlags};
-use rustix::fs::{fcntl_lock, FlockOperation};
-use rustix::process::{
-    fcntl_getlk, pidfd_open, pidfd_send_signal, Flock, FlockType, PidfdFlags, Signal,
-};
+use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
 use rustix::time::Timespec;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use signal_hook::consts::SIGTERM;
 use signal_hook::iterator::Signals;
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, OpenOptions, Permissions};
 use std::io::{stdin, stdout, BufReader, ErrorKind};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::sync::mpsc::{channel, Sender};
@@ -28,8 +27,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// A client says right away what it wants.
-const REQUEST_WITHIN: Duration = Duration::from_secs(5);
+/// A client says right away what it wants, and reads the answer right away.
+const TALK_WITHIN: Duration = Duration::from_secs(5);
 /// Enough for many agents at once, and few enough that they can't use up the machine.
 const MAX_CLIENTS: usize = 64;
 /// How long wiping the key may take. It waits while the vault is read or written.
@@ -52,14 +51,28 @@ pub struct Started {
 
 /// For the thread that has the key.
 enum Job {
-    Do {
-        step: String,
-        reply: Sender<Reply<serde_json::Value>>,
-    },
-    /// Fails if the vault was replaced.
-    Check(Sender<Reply<()>>),
+    /// What there is now of what a client wants. Fails if the vault was replaced.
+    Look(Purpose, Sender<Reply<Stored>>),
+    /// The next step of a client, and whether it was the last one.
+    Do(
+        String,
+        Arc<Approved>,
+        Sender<(Reply<serde_json::Value>, bool)>,
+    ),
     Forget,
 }
+
+/// What the user has said yes to.
+struct Approved {
+    purpose: Purpose,
+    /// What the prompt said about it.
+    stored: Stored,
+}
+
+/// The client may be of another version.
+const UNKNOWN_REQUEST: &str =
+    "The background process of envbro doesn't understand this request. If \
+     envbro was updated, the user has to run `envbro unlock` again";
 
 /// Runs until the vault has to be locked.
 pub fn run() -> Result<()> {
@@ -67,13 +80,16 @@ pub fn run() -> Result<()> {
     memory::harden()?;
     // Whatever goes wrong, it must not go on without the part that would lock the vault.
     std::panic::set_hook(Box::new(|_| exit(1)));
-    let start = receive(&mut BufReader::new(stdin().lock()));
+    let start = receive(&mut BufReader::new(stdin().lock()), MAX_REQUEST);
     let start = start?.context("This is a part of `envbro unlock`, and doesn't run on its own")?;
     // Away from the terminal, so that closing it doesn't end this process.
     rustix::process::setsid().context("Failed to leave the terminal")?;
 
     match unlock(start) {
         Ok((background, listener, started)) => {
+            // Until here the terminal shows what this process says, for example about the vault.
+            let nowhere = OpenOptions::new().write(true).open("/dev/null")?;
+            rustix::stdio::dup2_stderr(nowhere)?;
             send(stdout().lock(), &Reply::Ok(started))?;
             background.serve(listener)
         }
@@ -98,7 +114,7 @@ fn unlock(start: Start) -> Result<(Background, UnixListener, Started)> {
     });
     let bus = connect_to_bus()?;
     let inhibitor = events::watch_logind(&bus, forget())?;
-    let watches_compositor = events::watch_compositor(forget()).is_ok();
+    let watches_compositor = events::watch_compositor(forget());
 
     let (unlocked, result) = channel();
     let passphrase = SecretString::from(start.passphrase);
@@ -118,7 +134,7 @@ fn unlock(start: Start) -> Result<(Background, UnixListener, Started)> {
     result.recv()??;
 
     // Only now, so that a typo doesn't lock a vault that was unlocked before.
-    let place = take_place()?;
+    take_place()?;
     let path = socket_path()?;
     let _ = fs::remove_file(&path);
     let listener = UnixListener::bind(&path)
@@ -131,7 +147,7 @@ fn unlock(start: Start) -> Result<(Background, UnixListener, Started)> {
         root: start.root,
         jobs,
         approvals: Approvals::new(bus, start.reuse_minutes),
-        _held: (inhibitor, place),
+        _inhibitor: inhibitor,
     };
     Ok((background, listener, Started { watches_compositor }))
 }
@@ -139,20 +155,21 @@ fn unlock(start: Start) -> Result<(Background, UnixListener, Started)> {
 /// Has the key on its stack, and does one job after the other with it.
 fn keep(vault: UnlockedVault, queue: impl IntoIterator<Item = Job>) {
     for job in queue {
-        let failed = match job {
+        let is_useless = match job {
             Job::Forget => break,
-            Job::Check(reply) => {
-                let (checked, was_replaced) = is_replaced(vault.list().map(|_| ()));
-                let _ = reply.send(checked.map_err(Failure::from));
-                was_replaced
+            Job::Look(purpose, reply) => {
+                let (stored, is_useless) = check_key(look(&vault, &purpose));
+                let _ = reply.send(stored.map_err(Failure::from));
+                is_useless
             }
-            Job::Do { step, reply } => {
-                let (done, was_replaced) = is_replaced(take_step(&vault, &step));
-                let _ = reply.send(done.map_err(Failure::from));
-                was_replaced
+            Job::Do(step, approved, reply) => {
+                let (done, is_last) = take_step(&vault, &step, &approved);
+                let (done, is_useless) = check_key(done);
+                let _ = reply.send((done.map_err(Failure::from), is_last));
+                is_useless
             }
         };
-        if failed {
+        if is_useless {
             drop(vault);
             // For the client to get its error.
             thread::sleep(FORGET_WITHIN);
@@ -165,28 +182,72 @@ fn keep(vault: UnlockedVault, queue: impl IntoIterator<Item = Job>) {
 }
 
 /// Whether the key is of no use any more, and a better error for that.
-fn is_replaced<T>(result: Result<T>) -> (Result<T>, bool) {
+fn check_key<T>(result: Result<T>) -> (Result<T>, bool) {
+    let again = "The user has to run `envbro unlock` in a terminal and type the passphrase again";
     match result {
         Err(e) if e.is::<Replaced>() => (
             Err(anyhow!(
                 "The vault was replaced or has a new key since it was unlocked, so nothing was \
-                 done. The user has to run `envbro unlock` in a terminal and type the passphrase \
-                 again"
+                 done. {again}"
             )),
+            true,
+        ),
+        // The one that runs `unlock` then may be newer than this process.
+        Err(e) if e.is::<Newer>() => (
+            Err(anyhow!("A newer envbro has changed the vault. {again}")),
             true,
         ),
         result => (result, false),
     }
 }
 
-/// Does a step of a command. The caller has checked that the user has approved it.
-fn take_step(vault: &UnlockedVault, step: &str) -> Result<serde_json::Value> {
-    let step: Step = serde_json::from_str(step)?;
+fn look(vault: &UnlockedVault, purpose: &Purpose) -> Result<Stored> {
+    let (secret, key) = match purpose {
+        // Only for the check of the vault.
+        Purpose::Find => return vault.list().map(|_| Stored::Nothing),
+        Purpose::Use(secret)
+        | Purpose::Show(secret)
+        | Purpose::Set(secret)
+        | Purpose::Register { secret, .. }
+        | Purpose::Remove { secret, .. } => (secret, None),
+        Purpose::Add(secret, key) | Purpose::Describe(secret, key) => (secret, Some(key)),
+    };
+    Ok(match vault.keys(&secret.project, &secret.env)? {
+        None => Stored::Nothing,
+        Some(keys) if key.is_some_and(|key| keys.contains_key(key)) => Stored::Key,
+        Some(_) => Stored::Secret,
+    })
+}
+
+/// Does a step of a command, if it is a part of what the user has approved. Returns whether it was
+/// the last one: the user has approved one change, not as many as fit into the time.
+fn take_step(
+    vault: &UnlockedVault,
+    step: &str,
+    approved: &Approved,
+) -> (Result<serde_json::Value>, bool) {
+    let step = match serde_json::from_str(step) {
+        Ok(step) if is_part_of(&step, &approved.purpose) => step,
+        Ok(_) => return (Err(anyhow!("This is not what the user has approved")), true),
+        Err(e) => return (Err(anyhow!(e).context(UNKNOWN_REQUEST)), true),
+    };
+    let is_change = match step {
+        Step::List | Step::Keys(_) | Step::Check(_) | Step::CheckEnvFile(_) | Step::Get(_) => false,
+        Step::Put { .. } | Step::PutKey { .. } | Step::Describe { .. } | Step::Delete { .. } => {
+            true
+        }
+    };
+    (do_step(vault, step, approved.stored), is_change)
+}
+
+fn do_step(vault: &UnlockedVault, step: Step, stored: Stored) -> Result<serde_json::Value> {
     match step {
         Step::List => json(vault.list()?),
         Step::Keys(s) => json(vault.keys(&s.project, &s.env)?),
         Step::Check(s) => json(vault.check(&s.project, &s.env)?),
         Step::CheckEnvFile(s) => json(vault.check_env_file(&s.project, &s.env)?),
+        // The prompt may not have said that something gets read.
+        Step::Get(_) if stored == Stored::Nothing => Ok(serde_json::Value::Null),
         Step::Get(s) => json(vault.get(&s.project, &s.env)?),
         Step::Put {
             secret: s,
@@ -198,6 +259,11 @@ fn take_step(vault: &UnlockedVault, step: &str) -> Result<serde_json::Value> {
             if Path::new(&file.filename).file_name() != Some(file.filename.as_ref()) {
                 bail!("The name of the env file is not valid");
             }
+            // The prompt didn't say that something gets lost.
+            let expect = match stored {
+                Stored::Nothing => Expect::Nothing,
+                _ => expect,
+            };
             json(vault.put(&s.project, &s.env, &file, &changes, expect)?)
         }
         Step::PutKey {
@@ -206,7 +272,10 @@ fn take_step(vault: &UnlockedVault, step: &str) -> Result<serde_json::Value> {
             value,
             change,
             replace,
-        } => json(vault.put_key(&s.project, &s.env, &key, &value, change, replace)?),
+        } => {
+            let replace = replace && stored == Stored::Key;
+            json(vault.put_key(&s.project, &s.env, &key, &value, change, replace)?)
+        }
         Step::Describe {
             secret: s,
             key,
@@ -266,15 +335,6 @@ fn is_part_of(step: &Step, purpose: &Purpose) -> bool {
     }
 }
 
-fn is_change(step: &Step) -> bool {
-    match step {
-        Step::List | Step::Keys(_) | Step::Check(_) | Step::CheckEnvFile(_) | Step::Get(_) => false,
-        Step::Put { .. } | Step::PutKey { .. } | Step::Describe { .. } | Step::Delete { .. } => {
-            true
-        }
-    }
-}
-
 /// Wipes the key and ends the process. Ends it as well if the key is in use for too long: the
 /// kernel gives a process's memory to nobody else before it is wiped.
 fn forget(jobs: &Sender<Job>) {
@@ -291,8 +351,8 @@ struct Background {
     root: PathBuf,
     jobs: Sender<Job>,
     approvals: Approvals,
-    /// Closed when the process ends: what delays the sleep, and what shows that it runs.
-    _held: (zbus::zvariant::OwnedFd, File),
+    /// Delays the sleep until the process ends.
+    _inhibitor: zbus::zvariant::OwnedFd,
 }
 
 impl Background {
@@ -306,16 +366,13 @@ impl Background {
                 continue;
             };
             if Arc::strong_count(&background) > MAX_CLIENTS {
-                let _ = send(
-                    &client,
-                    &refusal(anyhow!("envbro has too many requests at once")),
-                );
+                refuse(&client, anyhow!("envbro has too many requests at once"));
                 continue;
             }
             let background = background.clone();
             thread::spawn(move || {
                 if let Err(e) = background.serve_client(&client) {
-                    let _ = send(&client, &refusal(e));
+                    refuse(&client, e);
                 }
             });
         }
@@ -324,13 +381,8 @@ impl Background {
 
     fn serve_client(&self, client: &UnixStream) -> Result<()> {
         let peer = peer(client)?;
-        client.set_read_timeout(Some(REQUEST_WITHIN))?;
-        client.set_write_timeout(Some(REQUEST_WITHIN))?;
-        let mut messages = BufReader::new(client);
-        let unknown =
-            "The background process of envbro doesn't understand this request. If envbro \
-             was updated, the user has to run `envbro unlock` again";
-        let request = receive(&mut messages).context(unknown)?;
+        let mut messages = BufReader::new(soon(client));
+        let request = receive(&mut messages, MAX_REQUEST).context(UNKNOWN_REQUEST)?;
         let Some(Request {
             protocol,
             root,
@@ -340,50 +392,52 @@ impl Background {
             return Ok(());
         };
         if protocol != PROTOCOL {
-            bail!(unknown);
+            bail!(UNKNOWN_REQUEST);
         }
         if root != self.root {
-            return send(client, &Reply::Ok(Access::OtherVault));
+            return send(soon(client), &Reply::Ok(Access::OtherVault));
         }
 
-        // Nobody has to approve what can't be done anyway.
-        let (reply, checked) = channel();
-        self.jobs.send(Job::Check(reply))?;
-        checked.recv()?.map_err(anyhow::Error::from)?;
-        let pid = peer.pid.as_raw_nonzero().get() as u32;
-        let until = self.approvals.get(&purpose, pid, || is_gone(client))?;
-        send(client, &Reply::Ok(Access::Approved))?;
+        // Before asking: a key that is of no use can't be approved, and the prompt has to say what
+        // will happen.
+        let (reply, stored) = channel();
+        self.jobs.send(Job::Look(purpose.clone(), reply))?;
+        let stored = stored.recv()?.map_err(anyhow::Error::from)?;
+        let is_gone = || is_gone(client);
+        let until = self.approvals.get(&purpose, stored, peer.pid, is_gone)?;
+        send(soon(client), &Reply::Ok(Access::Approved))?;
 
+        let approved = Arc::new(Approved { purpose, stored });
+        messages.get_mut().end = until;
         loop {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                bail!("The user's approval is too long ago. Try again");
-            }
-            client.set_read_timeout(Some(left))?;
-            let step = match receive_line(&mut messages) {
-                Ok(Some(step)) if Instant::now() < until => step,
+            let step = match receive_line(&mut messages, MAX_MESSAGE) {
+                Ok(Some(_)) | Err(_) if Instant::now() >= until => {
+                    bail!("The user's approval is too long ago. Try again")
+                }
                 Ok(None) => return Ok(()),
-                // The time is up, or the client sends something strange.
-                _ => bail!("The user's approval is too long ago. Try again"),
+                step => step?.unwrap_or_default(),
             };
-            let parsed: Step = serde_json::from_str(&step).context(unknown)?;
-            if !is_part_of(&parsed, &purpose) {
-                bail!("This is not what the user has approved");
-            }
-            let is_change = is_change(&parsed);
             let (reply, done) = channel();
-            self.jobs.send(Job::Do { step, reply })?;
-            send(client, &done.recv()?)?;
-            if is_change {
-                // The user has approved one, not as many as fit into the time.
+            self.jobs.send(Job::Do(step, approved.clone(), reply))?;
+            let (reply, is_last) = done.recv()?;
+            send(soon(client), &reply)?;
+            if is_last {
                 return Ok(());
             }
         }
     }
 }
 
-fn refusal(error: anyhow::Error) -> Reply<()> {
-    Err(error.into())
+/// For the next message.
+fn soon(socket: &UnixStream) -> Until<'_> {
+    Until {
+        socket,
+        end: Instant::now() + TALK_WITHIN,
+    }
+}
+
+fn refuse(client: &UnixStream, error: anyhow::Error) {
+    let _ = send(soon(client), &Reply::<()>::Err(error.into()));
 }
 
 /// Whether the other end is closed.
@@ -398,24 +452,26 @@ fn is_gone(client: &UnixStream) -> bool {
 
 // Only one of them at a time.
 
-/// Locked by the background process for as long as it runs, so the kernel knows which one that is.
-fn lock_file() -> Result<File> {
-    let path = runtime_dir()?.join("envbro.lock");
-    let mut options = OpenOptions::new();
-    let options = options.read(true).write(true).create(true).mode(0o600);
-    let file = options.open(&path);
-    file.with_context(|| format!("Failed to open {}", path.display()))
+/// Taken by the background process for as long as it runs. This is a name that is in no folder, so
+/// nobody can remove it or put something else in its place, and the kernel says whose it is.
+fn place() -> Result<SocketAddr> {
+    let dir = fs::canonicalize(runtime_dir()?).context("Can't find XDG_RUNTIME_DIR")?;
+    let name = [b"envbro:", dir.as_os_str().as_bytes()].concat();
+    SocketAddr::from_abstract_name(name).context("The path in XDG_RUNTIME_DIR is too long")
 }
 
-fn take_place() -> Result<File> {
-    // It is released as soon as any file of this process that is open on it gets closed.
-    let file = lock_file()?;
+fn take_place() -> Result<()> {
+    let place = place()?;
     for _ in 0..10 {
-        stop(&file)?;
-        match fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => return Ok(file),
-            Err(e) if [ErrorKind::WouldBlock, ErrorKind::PermissionDenied].contains(&e.kind()) => {}
-            Err(e) => return Err(e).context("Failed to lock envbro.lock"),
+        stop_running()?;
+        match UnixListener::bind_addr(&place) {
+            Ok(listener) => {
+                // Being connected says enough.
+                thread::spawn(move || listener.incoming().for_each(drop));
+                return Ok(());
+            }
+            Err(e) if e.kind() == ErrorKind::AddrInUse => {}
+            Err(e) => return Err(e).context("Failed to show that the vault is unlocked"),
         }
     }
     bail!("Another `envbro unlock` is running")
@@ -423,45 +479,52 @@ fn take_place() -> Result<File> {
 
 /// Ends the background process, if there is one. When this returns, it is gone and its key too.
 pub fn stop_running() -> Result<()> {
-    stop(&lock_file()?)
-}
-
-fn stop(lock: &File) -> Result<()> {
-    let holder = || -> Result<_> {
-        let held = fcntl_getlk(lock, &Flock::from(FlockType::WriteLock))?;
-        Ok(held.filter(|held| held.typ != FlockType::Unlocked))
-    };
-    let Some(held) = holder()? else {
-        return Ok(());
-    };
-    let pid = held
-        .pid
-        .context("Can't tell which process has the vault's key")?;
-    let failed = || {
-        format!(
-            "Failed to end process {}, which has the vault's key",
-            pid.as_raw_nonzero()
-        )
-    };
-    let process = match pidfd_open(pid, PidfdFlags::empty()) {
-        Err(rustix::io::Errno::SRCH) => return Ok(()),
-        process => process.with_context(failed)?,
-    };
-    // Otherwise it has ended in the meantime, and another process may have its number.
-    if holder()?.is_some_and(|held| held.pid == Some(pid)) {
+    let place = place()?;
+    for _ in 0..10 {
+        let Some(pid) = holder(&place)? else {
+            return Ok(());
+        };
+        let failed = || {
+            let pid = pid.as_raw_nonzero();
+            format!("Failed to end process {pid}, which has the vault's key")
+        };
+        let process = match pidfd_open(pid, PidfdFlags::empty()) {
+            Err(rustix::io::Errno::SRCH) => continue,
+            process => process.with_context(failed)?,
+        };
+        // Otherwise it has ended in the meantime, and another process may have its number.
+        if holder(&place)? != Some(pid) {
+            continue;
+        }
         // Whatever it is busy with, it can't ignore the second one.
-        for signal in [Signal::TERM, Signal::KILL] {
+        let has_ended = |signal| -> Result<bool> {
             match pidfd_send_signal(&process, signal) {
-                Err(rustix::io::Errno::SRCH) => return Ok(()),
+                Err(rustix::io::Errno::SRCH) => return Ok(true),
                 sent => sent.with_context(failed)?,
             }
             let mut ended = [PollFd::new(&process, PollFlags::IN)];
             let patience = Timespec::try_from(4 * FORGET_WITHIN)?;
-            if poll(&mut ended, Some(&patience))? > 0 {
-                return Ok(());
-            }
+            Ok(poll(&mut ended, Some(&patience))? > 0)
+        };
+        if !has_ended(Signal::TERM)? && !has_ended(Signal::KILL)? {
+            bail!(failed());
         }
-        bail!(failed());
     }
-    Ok(())
+    bail!("Something keeps starting background processes, so the vault may still be unlocked")
+}
+
+/// The process that has the key. Also asks at the socket that commands use, in case that one was
+/// started where the names of sockets are kept apart, as in a container.
+fn holder(place: &SocketAddr) -> Result<Option<Pid>> {
+    for socket in [
+        UnixStream::connect_addr(place),
+        UnixStream::connect(socket_path()?),
+    ] {
+        match socket {
+            Ok(socket) => return Ok(Some(peer(&socket)?.pid)),
+            Err(e) if [ErrorKind::NotFound, ErrorKind::ConnectionRefused].contains(&e.kind()) => {}
+            Err(e) => return Err(e).context("Can't tell whether the vault is unlocked"),
+        }
+    }
+    Ok(None)
 }

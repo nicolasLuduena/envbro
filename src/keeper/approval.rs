@@ -5,8 +5,10 @@ use crate::access::Purpose;
 use crate::escape::escape;
 use crate::name::SecretName;
 use anyhow::{bail, Context, Result};
+use rustix::process::Pid;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
@@ -22,8 +24,11 @@ const FIND_FOR: u32 = 10;
 const CHANGE_WITHIN: u32 = 10;
 /// Reading comes right after the approval.
 const READ_WITHIN: Duration = Duration::from_secs(10);
-/// So that a finger that is still on the reader doesn't approve the next request too.
+/// So that a finger that is on its way to the reader, or still on it, doesn't approve another request
+/// than the one the user has read. Longer after each prompt in a row that wasn't approved, up to the
+/// maximum, which is short enough to not keep the user from their own requests.
 const BETWEEN_PROMPTS: Duration = Duration::from_secs(1);
+const MAX_BETWEEN_PROMPTS: Duration = Duration::from_secs(3);
 /// Of the command in a prompt, in characters. Desktops may show the prompt on a single line.
 const MAX_COMMAND: usize = 80;
 const MAX_KEY: usize = 40;
@@ -46,8 +51,47 @@ pub struct Approvals {
     reuse: Option<u8>,
     find_until: Mutex<Option<Instant>>,
     use_until: Mutex<HashMap<SecretName, Instant>>,
-    /// Held while the user is asked. Has when the last prompt was approved.
-    prompt: Mutex<Option<Instant>>,
+    /// Held while the user is asked.
+    last: Mutex<LastPrompt>,
+}
+
+#[derive(Default)]
+struct LastPrompt {
+    /// When it went away, for whatever reason.
+    ended: Option<Instant>,
+    /// How many in a row weren't approved.
+    in_vain: u32,
+}
+
+impl LastPrompt {
+    /// Until the next prompt may appear.
+    fn wait(&self) {
+        if let Some(ended) = self.ended {
+            let pause = BETWEEN_PROMPTS * (1 + self.in_vain);
+            thread::sleep(
+                pause
+                    .min(MAX_BETWEEN_PROMPTS)
+                    .saturating_sub(ended.elapsed()),
+            );
+        }
+    }
+
+    fn ends(&mut self, is_approved: bool) {
+        self.ended = Some(Instant::now());
+        self.in_vain = match is_approved {
+            true => 0,
+            false => self.in_vain.saturating_add(1).min(10),
+        };
+    }
+}
+
+/// What the vault has now of what a command wants to change.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Stored {
+    Nothing,
+    /// The secret, but not the key.
+    Secret,
+    Key,
 }
 
 impl Approvals {
@@ -57,7 +101,7 @@ impl Approvals {
             reuse,
             find_until: Mutex::default(),
             use_until: Mutex::default(),
-            prompt: Mutex::default(),
+            last: Mutex::default(),
         }
     }
 
@@ -66,27 +110,45 @@ impl Approvals {
     pub fn get(
         &self,
         purpose: &Purpose,
-        client: u32,
+        stored: Stored,
+        client: Pid,
         is_gone: impl Fn() -> bool,
     ) -> Result<Instant> {
         if let Some(until) = self.earlier(purpose) {
             return Ok(until);
         }
-        let mut last = self.prompt.lock().unwrap();
+        let mut last = self.last.lock().unwrap();
         // Somebody else may have waited for the same.
         if let Some(until) = self.earlier(purpose) {
             return Ok(until);
         }
-        if let Some(last) = *last {
-            thread::sleep(BETWEEN_PROMPTS.saturating_sub(last.elapsed()));
-        }
+        self.check_rules()?;
+        last.wait();
         if is_gone() {
             bail!("The command that asked has ended");
         }
-        let details = prompt(purpose, &command_of(client)?, self.reuse);
-        self.ask(&details, is_gone)?;
+        let details = prompt(purpose, stored, &command_of(client, purpose)?, self.reuse);
+        let answer = self.ask(&details, is_gone);
+        if !matches!(answer, Ok(Answer::NotAsked)) {
+            last.ends(matches!(answer, Ok(Answer::Approved { .. })));
+        }
+        match answer? {
+            Answer::Approved { remembered_as } => {
+                if let Some(id) = remembered_as {
+                    // If this fails, the next request finds it.
+                    let _ = self.forget_approval(&id);
+                }
+            }
+            Answer::Declined => bail!("The user declined the request"),
+            Answer::Refused => {
+                bail!("The request was not approved, for example after a wrong finger or password")
+            }
+            Answer::NotAsked => bail!(
+                "There is no polkit agent to ask the user with. Only a desktop session has one. \
+                 Without it, envbro needs ENVBRO_PASSPHRASE"
+            ),
+        }
         let now = Instant::now();
-        *last = Some(now);
 
         Ok(match purpose {
             Purpose::Find => {
@@ -124,18 +186,30 @@ impl Approvals {
         }
     }
 
-    fn ask(&self, details: &Details, is_gone: impl Fn() -> bool) -> Result<()> {
-        // Without the user first. If polkit says yes to that, a rule on this machine lets any
-        // process through, so its answer says nothing about the user.
-        match check(&self.bus, details, None)? {
-            Answer::Approved => bail!(
-                "polkit allows this without asking the user, so envbro doesn't take it as an \
-                 approval. Remove the rule for it in /etc/polkit-1/rules.d"
-            ),
-            Answer::Refused => bail!("polkit doesn't let the user approve this"),
-            Answer::Declined | Answer::NotAsked => {}
+    /// Fails if polkit answers without the user, so that its answer to a prompt says something.
+    fn check_rules(&self) -> Result<()> {
+        // A rule can also make polkit remember an approval, maybe more than one.
+        for _ in 0..10 {
+            match check(&self.bus, &Details::new(), None)? {
+                Answer::Approved {
+                    remembered_as: Some(id),
+                } => self.forget_approval(&id)?,
+                Answer::Approved { .. } => break,
+                Answer::Refused => bail!("polkit doesn't let the user approve this"),
+                Answer::Declined | Answer::NotAsked => return Ok(()),
+            }
         }
+        bail!(
+            "polkit allows this without asking the user, so envbro doesn't take it as an approval. \
+             Remove the rule for it in /etc/polkit-1/rules.d or /usr/share/polkit-1/rules.d"
+        )
+    }
 
+    fn forget_approval(&self, id: &str) -> Result<()> {
+        call(&self.bus, "RevokeTemporaryAuthorizationById", &id).map(|_| ())
+    }
+
+    fn ask(&self, details: &Details, is_gone: impl Fn() -> bool) -> Result<Answer> {
         static PROMPTS: AtomicU32 = AtomicU32::new(0);
         let id = format!("envbro-{}", PROMPTS.fetch_add(1, Ordering::Relaxed));
         let (sender, answer) = channel();
@@ -153,17 +227,7 @@ impl Approvals {
                 break "The command that asked has ended";
             }
             match answer.recv_timeout(left.min(Duration::from_millis(100))) {
-                Ok(answer) => match answer? {
-                    Answer::Approved => return Ok(()),
-                    Answer::Declined => bail!("The user declined the request"),
-                    Answer::Refused => bail!(
-                        "The request was not approved, for example after a wrong finger or password"
-                    ),
-                    Answer::NotAsked => bail!(
-                        "There is no polkit agent to ask the user with. Only a desktop session has \
-                         one. Without it, envbro needs ENVBRO_PASSPHRASE"
-                    ),
-                },
+                Ok(answer) => return answer,
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => bail!("Failed to ask the user"),
             }
@@ -172,7 +236,12 @@ impl Approvals {
         // has to happen before the next one.
         let cancelled = call(&self.bus, "CancelCheckAuthorization", &id);
         if cancelled.is_ok() {
-            let _ = answer.recv_timeout(Duration::from_secs(5));
+            if let Ok(Ok(Answer::Approved {
+                remembered_as: Some(id),
+            })) = answer.recv_timeout(Duration::from_secs(5))
+            {
+                let _ = self.forget_approval(&id);
+            }
         }
         bail!(error)
     }
@@ -182,7 +251,10 @@ impl Approvals {
 type Details = HashMap<&'static str, String>;
 
 enum Answer {
-    Approved,
+    Approved {
+        /// If polkit will say yes to the next request without asking.
+        remembered_as: Option<String>,
+    },
     Declined,
     /// A wrong finger or password, or a rule against it.
     Refused,
@@ -211,10 +283,12 @@ fn check(bus: &Connection, details: &Details, id: Option<&str>) -> Result<Answer
     );
     let reply = call(bus, "CheckAuthorization", &request)?;
     let body = reply.body();
-    let ((is_authorized, is_challenge, details),): ((bool, bool, HashMap<String, String>),) =
+    let ((is_authorized, is_challenge, mut details),): ((bool, bool, HashMap<String, String>),) =
         body.deserialize()?;
     Ok(if is_authorized {
-        Answer::Approved
+        Answer::Approved {
+            remembered_as: details.remove("polkit.temporary_authorization_id"),
+        }
     } else if is_challenge {
         Answer::NotAsked
     } else if details.contains_key("polkit.dismissed") {
@@ -253,26 +327,31 @@ fn call(
 /// so nothing in their values is replaced in turn.
 ///
 /// The name of the secret comes before anything that others choose the length of.
-fn prompt(purpose: &Purpose, command: &str, reuse: Option<u8>) -> Details {
+fn prompt(purpose: &Purpose, stored: Stored, command: &str, reuse: Option<u8>) -> Details {
     use Purpose::*;
-    let message = match purpose {
-        Find => "find secrets by name and description for $(minutes) min",
-        Use(_) if reuse.is_some() => "use $(secret) for $(minutes) min",
-        Use(_) => "use $(secret)",
-        Show(_) => "show the values of $(secret)",
-        Set(_) => "write the values of $(secret) to a file",
-        Add(..) => "change $(secret), setting $(key)",
-        Describe(..) => "change $(secret), describing $(key)",
-        Register { force: true, .. } => "overwrite $(secret)",
-        Register { force: false, .. } => "read and overwrite $(secret)",
-        Remove { force: true, .. } => "remove $(secret)",
-        Remove { force: false, .. } => "read and remove $(secret)",
+    let message = match (purpose, stored) {
+        // From then on it isn't only for this command.
+        (Find, _) => {
+            "let any command find secrets by name and description for $(minutes) min, asked by"
+        }
+        (Use(_), _) if reuse.is_some() => {
+            "let any command use $(secret) for $(minutes) min, asked by"
+        }
+        (Use(_), _) => "use $(secret), for",
+        (Show(_), _) => "show the values of $(secret), for",
+        (Set(_), _) => "write the values of $(secret) to a file, for",
+        (Add(..), Stored::Nothing) => "store $(secret) with $(key), for",
+        (Add(..), Stored::Secret) => "change $(secret), adding $(key), for",
+        (Add(..), Stored::Key) => "change $(secret), replacing the value of $(key), for",
+        (Describe(..), _) => "change $(secret), describing $(key), for",
+        (Register { .. }, Stored::Nothing) => "store $(secret), for",
+        (Register { force: true, .. }, _) => "overwrite $(secret), for",
+        (Register { force: false, .. }, _) => "read and overwrite $(secret), for",
+        (Remove { force: true, .. }, _) => "remove $(secret), for",
+        (Remove { force: false, .. }, _) => "read and remove $(secret), for",
     };
     let mut details = HashMap::from([
-        (
-            "polkit.message",
-            format!("envbro: {message}, for: $(command)"),
-        ),
+        ("polkit.message", format!("envbro: {message}: $(command)")),
         ("command", shorten(command, MAX_COMMAND)),
     ]);
     match purpose {
@@ -304,13 +383,18 @@ fn prompt(purpose: &Purpose, command: &str, reuse: Option<u8>) -> Details {
 /// what gets the secret.
 ///
 /// Any program can choose what its command line looks like, so this is information, and no proof.
-fn command_of(pid: u32) -> Result<String> {
+fn command_of(pid: Pid, purpose: &Purpose) -> Result<String> {
+    let of = format!("/proc/{}", pid.as_raw_nonzero());
     let mut line = vec![];
-    File::open(format!("/proc/{pid}/cmdline"))
+    File::open(format!("{of}/cmdline"))
         .and_then(|file| file.take(64 * 1024).read_to_end(&mut line))
         .context("Can't tell which command asks")?;
     let line = String::from_utf8_lossy(&line);
-    let command = command_text(&line);
+    let program = fs::read_link(format!("{of}/exe")).unwrap_or_default();
+    let program = program.file_name().unwrap_or_default().to_string_lossy();
+    // The file may have been replaced since it was started.
+    let is_envbro = program.trim_end_matches(" (deleted)") == "envbro";
+    let command = command_text(&line, is_envbro && matches!(purpose, Purpose::Use(_)));
     if command.is_empty() {
         bail!("Can't tell which command asks");
     }
@@ -318,9 +402,9 @@ fn command_of(pid: u32) -> Result<String> {
 }
 
 /// `line` has a NUL after each argument.
-fn command_text(line: &str) -> String {
+fn command_text(line: &str, is_run: bool) -> String {
     let args: Vec<_> = line.split_terminator('\0').collect();
-    if let [_, "run", rest @ ..] = &args[..] {
+    if let ([_, "run", rest @ ..], true) = (&args[..], is_run) {
         if let Some(at) = rest.iter().position(|arg| *arg == "--") {
             return clean(&rest[at + 1..].join(" "));
         }
@@ -357,8 +441,9 @@ fn shorten(text: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
-    fn shown(purpose: &Purpose, line: &str, reuse: Option<u8>) -> String {
-        let details = prompt(purpose, &command_text(line), reuse);
+    fn shown(purpose: &Purpose, stored: Stored, line: &str, reuse: Option<u8>) -> String {
+        let command = command_text(line, matches!(purpose, Purpose::Use(_)));
+        let details = prompt(purpose, stored, &command, reuse);
         let text = details["polkit.message"].clone();
         let names = ["secret", "key", "minutes", "command"];
         names.iter().fold(text, |text, name| {
@@ -370,25 +455,52 @@ mod tests {
     #[test]
     fn a_prompt_says_what_for() {
         let secret: SecretName = "github/triage".parse().unwrap();
-        let key = "TOKEN".parse().unwrap();
         let run = "/usr/bin/envbro\0run\0github/triage\0--\0gh\0issue\0list\0";
         let using = Purpose::Use(secret.clone());
         assert_eq!(
-            shown(&using, run, None),
+            shown(&using, Stored::Secret, run, None),
             "envbro: use github/triage, for: gh issue list"
         );
         assert_eq!(
-            shown(&using, run, Some(5)),
-            "envbro: use github/triage for 5 min, for: gh issue list"
+            shown(&using, Stored::Secret, run, Some(5)),
+            "envbro: let any command use github/triage for 5 min, asked by: gh issue list"
         );
+        let find = "/usr/bin/envbro\0find\0a  b\0";
         assert_eq!(
-            shown(&Purpose::Find, "/usr/bin/envbro\0find\0a  b\0", None),
-            "envbro: find secrets by name and description for 10 min, for: envbro find a b"
+            shown(&Purpose::Find, Stored::Nothing, find, None),
+            "envbro: let any command find secrets by name and description for 10 min, asked by: \
+             envbro find a b"
         );
-        assert_eq!(
-            shown(&Purpose::Add(secret, key), "x\0", None),
-            "envbro: change github/triage, setting TOKEN, for: x"
-        );
+    }
+
+    #[test]
+    fn a_prompt_says_what_gets_lost() {
+        let secret: SecretName = "github/triage".parse().unwrap();
+        let add = Purpose::Add(secret.clone(), "TOKEN".parse().unwrap());
+        let register = |force| Purpose::Register {
+            secret: secret.clone(),
+            force,
+        };
+        for (purpose, stored, text) in [
+            (&add, Stored::Nothing, "store github/triage with TOKEN"),
+            (&add, Stored::Secret, "change github/triage, adding TOKEN"),
+            (
+                &add,
+                Stored::Key,
+                "change github/triage, replacing the value of TOKEN",
+            ),
+            (&register(false), Stored::Nothing, "store github/triage"),
+            (&register(true), Stored::Nothing, "store github/triage"),
+            (
+                &register(false),
+                Stored::Secret,
+                "read and overwrite github/triage",
+            ),
+            (&register(true), Stored::Secret, "overwrite github/triage"),
+        ] {
+            let expected = format!("envbro: {text}, for: x");
+            assert_eq!(shown(purpose, stored, "x\0", None), expected);
+        }
     }
 
     #[test]
@@ -397,7 +509,8 @@ mod tests {
             "envbro\0run\0a/b\0--\0sh\0-c\0true{}; evil\0",
             " x".repeat(99)
         );
-        let text = shown(&Purpose::Use("a/b".parse().unwrap()), &line, None);
+        let using = Purpose::Use("a/b".parse().unwrap());
+        let text = shown(&using, Stored::Secret, &line, None);
         let command = text.split_once("for: ").unwrap().1;
         assert_eq!(command.chars().count(), MAX_COMMAND);
         assert!(command.starts_with("sh -c true x x") && command.ends_with('…'));
@@ -405,11 +518,23 @@ mod tests {
 
     #[test]
     fn a_command_line_that_is_not_envbros_is_shown_as_it_is() {
-        assert_eq!(
-            command_text("/tmp/python3\0x.py\0--\0gh\0"),
-            "python3 x.py -- gh"
-        );
-        assert_eq!(command_text("envbro\0run\0a/b\0"), "envbro run a/b");
-        assert_eq!(command_text(""), "");
+        let line = "/tmp/python3\0run\0x.py\0--\0gh\0";
+        assert_eq!(command_text(line, false), "python3 run x.py -- gh");
+        assert_eq!(command_text(line, true), "gh");
+        assert_eq!(command_text("envbro\0run\0a/b\0", true), "envbro run a/b");
+        assert_eq!(command_text("", true), "");
+    }
+
+    #[test]
+    fn prompts_come_slower_after_each_in_vain() {
+        let mut last = LastPrompt::default();
+        let mut wait = |is_approved| {
+            last.ends(is_approved);
+            let started = Instant::now();
+            last.wait();
+            started.elapsed().as_millis() / 100 * 100
+        };
+        let waited = [true, false, false, false, true].map(&mut wait);
+        assert_eq!(waited, [1000, 2000, 3000, 3000, 1000]);
     }
 }

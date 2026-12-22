@@ -1,7 +1,8 @@
 //! The side of the commands: starts and ends the background process, and asks it.
 
 use super::background::{stop_running, Start, Started};
-use super::wire::{peer, receive, send, socket_path, Access, Reply, Request, PROTOCOL};
+use super::wire::{peer, receive, send, send_line, socket_path, to_line};
+use super::wire::{Access, Reply, Request, MAX_MESSAGE, PROTOCOL};
 use super::{setup, LOCKED};
 use crate::access::{Purpose, Step};
 use crate::escape::tell;
@@ -26,8 +27,8 @@ impl Client {
     fn exchange<T: DeserializeOwned>(&self, message: &impl serde::Serialize) -> Result<T> {
         let mut socket = self.0.borrow_mut();
         // If the other end is closed, what it has said before that may still explain why.
-        let _ = send(socket.get_ref(), message);
-        let reply = receive::<Reply<T>>(&mut socket);
+        let _ = send_line(socket.get_ref(), &to_line(message)?);
+        let reply = receive::<Reply<T>>(&mut socket, MAX_MESSAGE);
         // At the end there is nothing to read, or an error if it didn't read everything.
         let reply = reply.ok().flatten().context(LOCKED)?;
         Ok(reply?)
@@ -79,14 +80,13 @@ pub fn unlock(vault: &Vault, reuse_minutes: Option<u8>) -> Result<()> {
         .env_remove("ENVBRO_PASSPHRASE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
         .spawn()
         .context("Failed to start the background process")?;
     // If it has ended, there is no answer either.
     let _ = background.stdin.take().map(|stdin| send(stdin, &start));
     drop(start);
     let answer = background.stdout.take().context("No answer")?;
-    let answer = receive::<Reply<Started>>(&mut BufReader::new(answer));
+    let answer = receive::<Reply<Started>>(&mut BufReader::new(answer), MAX_MESSAGE);
     let started = match answer.ok().flatten() {
         Some(Ok(started)) => started,
         failed => {

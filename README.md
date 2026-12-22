@@ -135,11 +135,15 @@ You need a desktop session with polkit and a polkit agent, which is what shows t
 
 With `envbro unlock --reuse-approval 5`, a touch for `run` lets **any** command use the same secret for the next 5 minutes, not only the one that asked. You can choose 1 to 60 minutes. This is only kept until the vault is locked, and only someone with the passphrase can change it.
 
-If you decline, or don't answer for a minute, the command fails and gets nothing. If `ENVBRO_PASSPHRASE` is set, commands use that and never ask, so take it out of your agents' environment.
+If you decline, or don't answer for a minute, the command fails and gets nothing. Env files over 32 MB only work with `ENVBRO_PASSPHRASE`. If `ENVBRO_PASSPHRASE` is set, commands use that and never ask, so take it out of your agents' environment.
 
 #### What the prompt can and can't tell you
 
-The prompt names the secret first and then the command that asks, for example `envbro: use github/triage, for: gh issue list`. The secret is certain: envbro hands out no other one. **The command is not.** It is what the asking program says its command line is, and any program can make that up. It can also be cut off, and it doesn't show what a script does. If a prompt comes when you don't expect one, decline it.
+The prompt names the secret first and then the command that asks, for example `envbro: use github/triage, for: gh issue list`. With `--reuse-approval 5` it says `envbro: let any command use github/triage for 5 min, asked by: gh issue list`.
+
+envbro only does what its prompt says, with the secret that it names. **The command is no proof.** It is what the asking program says its command line is, and any program can make that up. It can also be cut off, and it doesn't show what a script does. If a prompt comes when you don't expect one, decline it.
+
+After each prompt, envbro waits for a second before it shows the next one, so that your finger doesn't approve something you haven't read. After prompts that you didn't approve it waits up to 3 seconds.
 
 #### When the vault gets locked
 
@@ -147,7 +151,7 @@ The key is gone, and the passphrase is needed again:
 
 * when the screen locks, see below,
 * before the machine sleeps or hibernates. envbro makes it wait until the key is gone,
-* when you log out or restart,
+* when you log out or restart, or when the compositor or logind ends,
 * after `envbro lock`, and when the background process ends for any other reason.
 
 envbro notices that the screen locks in one of two ways:
@@ -159,10 +163,13 @@ If the compositor doesn't offer it, `envbro unlock` prints a warning. Then let w
 
 #### What it doesn't protect against
 
-* Malware that runs as your user. It can wait until you approve something and read the secret from the command that gets it, or replace envbro.
+* Malware that runs as your user. For example, it can:
+  * wait until you approve something, and read the secret from the command that gets it,
+  * replace envbro, or take the place of its background process, which then gets the value that you type for `envbro add`,
+  * register a polkit agent of its own, which shows you another text than envbro's.
 * Root, and polkit rules that root has set. envbro refuses if polkit approves something without asking you.
 
-The key itself is locked in memory, so it doesn't get into the swap. The background process writes no core dumps, and your other processes can't read its memory. If the system doesn't allow this, `envbro unlock` fails. Values and the passphrase are only in its memory for a moment and are wiped after that, but that part of its memory isn't kept out of the swap. Internal values of the cipher that are derived from the key aren't all wiped before the process ends.
+The key itself is locked in memory, so it doesn't get into the swap. The background process writes no core dumps, and your other processes can't read its memory. If the system doesn't allow this, `envbro unlock` fails. Values and the passphrase are only in its memory for a moment and are wiped after that, but that part of its memory isn't kept out of the swap. The same goes for the key while a vault from an older version is upgraded, which happens once. Internal values of the cipher that are derived from the key aren't all wiped before the process ends.
 
 ### Register New Environment
 
