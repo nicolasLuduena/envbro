@@ -6,7 +6,7 @@
 use crate::escape::{escape, tell};
 use crate::mask::{Masker, Patterns};
 use anyhow::{Context, Result};
-use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::event::{PollFlags, Timespec};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::{Errno, FdFlags};
 use rustix::pipe::PIPE_BUF;
@@ -132,9 +132,14 @@ fn was_typed(info: &libc::siginfo_t) -> bool {
 #[cfg(target_os = "macos")]
 fn was_typed(info: &libc::siginfo_t) -> bool {
     use rustix::process::getsid;
-    let in_foreground = File::open("/dev/tty")
+    // Opening it can block otherwise.
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let in_foreground = rustix::fs::open("/dev/tty", flags, Mode::empty())
         .is_ok_and(|tty| rustix::termios::tcgetpgrp(tty).is_ok_and(|group| group == getpgrp()));
-    // It has no session any more if it has ended, as the `kill` command has. 0 is the kernel.
+    // It has no session any more if it has ended, as the `kill` command has. 0 means that macOS
+    // doesn't know: it keeps only the latest sender of all signals, and none while envbro is
+    // stopped. Then it counts as typed, because a person can send a signal that got lost again, but
+    // many commands lose data after a second Ctrl-C.
     let from_outside = Pid::from_raw(info.si_pid)
         .is_none_or(|sender| getsid(Some(sender)).is_ok_and(|session| Ok(session) != getsid(None)));
     in_foreground && from_outside
@@ -147,6 +152,62 @@ fn is_at_terminal() -> bool {
     stdin.is_terminal()
         && std::io::stdout().is_terminal()
         && rustix::termios::tcgetpgrp(&stdin).is_ok_and(|group| group == getpgrp())
+}
+
+/// Waits until some of these are ready, and tells which. None are if the time is up.
+#[cfg(not(target_os = "macos"))]
+fn wait_for(
+    fds: &[(BorrowedFd<'_>, PollFlags)],
+    timeout: Option<&Timespec>,
+) -> rustix::io::Result<Vec<bool>> {
+    use rustix::event::{poll, PollFd};
+    let fds = fds.iter();
+    let mut fds: Vec<_> = fds
+        .map(|(fd, flags)| PollFd::from_borrowed_fd(*fd, *flags))
+        .collect();
+    poll(&mut fds, timeout)?;
+    Ok(fds.iter().map(|fd| !fd.revents().is_empty()).collect())
+}
+
+/// The same for macOS, where `poll` can't wait for `/dev/tty`.
+#[cfg(target_os = "macos")]
+fn wait_for(
+    fds: &[(BorrowedFd<'_>, PollFlags)],
+    timeout: Option<&Timespec>,
+) -> rustix::io::Result<Vec<bool>> {
+    use rustix::event::{fd_set_insert, fd_set_num_elements, select, FdSetElement, FdSetIter};
+    use std::os::fd::AsRawFd;
+    let bound = fds.iter().map(|(fd, _)| fd.as_raw_fd() + 1).max();
+    let bound = bound.unwrap_or_default();
+    let mut to_read = vec![FdSetElement::default(); fd_set_num_elements(fds.len(), bound)];
+    let mut to_write = to_read.clone();
+    for (fd, flags) in fds {
+        let set = if flags.contains(PollFlags::OUT) {
+            &mut to_write
+        } else {
+            &mut to_read
+        };
+        fd_set_insert(set, fd.as_raw_fd());
+    }
+    // SAFETY: all of them are open, because they are borrowed.
+    unsafe {
+        select(
+            bound,
+            Some(&mut to_read),
+            Some(&mut to_write),
+            None,
+            timeout,
+        )?
+    };
+    let is_ready = |(fd, flags): &(BorrowedFd<'_>, PollFlags)| {
+        let set = if flags.contains(PollFlags::OUT) {
+            &to_write
+        } else {
+            &to_read
+        };
+        FdSetIter::new(set).any(|ready| ready == fd.as_raw_fd())
+    };
+    Ok(fds.iter().map(is_ready).collect())
 }
 
 /// A running command and what connects it to the outside.
@@ -252,26 +313,26 @@ impl Session {
     fn wait(&mut self, signals: impl AsFd) -> Result<()> {
         let stdin = std::io::stdin();
         let mut events = vec![Event::Signal];
-        let mut fds = vec![PollFd::new(&signals, PollFlags::IN)];
+        let mut fds = vec![(signals.as_fd(), PollFlags::IN)];
         for (i, output) in self.outputs.iter().enumerate() {
             // Nothing new is read before the reader took the last piece.
             if !output.pending.is_empty() {
                 events.push(Event::Reader(i));
-                fds.push(PollFd::new(&output.reader, PollFlags::OUT));
+                fds.push((output.reader, PollFlags::OUT));
             } else if let Some(source) = &output.source {
                 events.push(Event::Output(i));
-                fds.push(PollFd::new(source, PollFlags::IN));
+                fds.push((source.as_fd(), PollFlags::IN));
             }
         }
         match &self.keyboard {
             // As with the output.
             Some(k) if !k.typed.is_empty() => {
                 events.push(Event::Keyboard);
-                fds.push(PollFd::new(&k.terminal, PollFlags::OUT));
+                fds.push((k.terminal.as_fd(), PollFlags::OUT));
             }
             Some(k) if !k.ended => {
                 events.push(Event::Keyboard);
-                fds.push(PollFd::new(&stdin, PollFlags::IN));
+                fds.push((stdin.as_fd(), PollFlags::IN));
             }
             _ => {}
         }
@@ -287,12 +348,11 @@ impl Session {
             peek.then_some(PEEK_AFTER)
         };
         let timeout = timeout.map(Timespec::try_from).transpose()?;
-        let count = match poll(&mut fds, timeout.as_ref()) {
+        let ready = match wait_for(&fds, timeout.as_ref()) {
             Err(Errno::INTR) => return Ok(()),
-            count => count?,
+            ready => ready?,
         };
-        let ready: Vec<bool> = fds.iter().map(|fd| !fd.revents().is_empty()).collect();
-        if count == 0 {
+        if !ready.contains(&true) {
             if giving_up {
                 // Exit code 0 would mean that all of it is there.
                 self.interrupted = true;
@@ -495,8 +555,8 @@ impl Output {
     /// If the reader is ready, a pipe takes this many bytes without blocking.
     fn write(&mut self) {
         // The other output may lead to the same pipe, and may just have filled it.
-        let mut reader = [PollFd::new(&self.reader, PollFlags::OUT)];
-        if !matches!(poll(&mut reader, Some(&Timespec::default())), Ok(1)) {
+        let reader = [(self.reader, PollFlags::OUT)];
+        if !wait_for(&reader, Some(&Timespec::default())).is_ok_and(|ready| ready[0]) {
             return;
         }
         let (piece, _) = self.pending.as_slices();
