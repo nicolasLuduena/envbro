@@ -156,8 +156,9 @@ impl Dialog {
         done
     }
 
-    /// As on a disk that is full after `blocks` * 512 bytes of any file: the write that crosses the
-    /// limit fails, or the kernel kills envbro in the middle of it.
+    /// As on a disk that is full after this many blocks of any file: the write that crosses the
+    /// limit fails, or the kernel kills envbro in the middle of it. A block has 512 bytes, or 1024
+    /// in the `sh` of macOS.
     #[track_caller]
     pub fn run_limited(&self, sb: &Sandbox, stop: Stop, blocks: u32) -> Done {
         let trap = match stop {

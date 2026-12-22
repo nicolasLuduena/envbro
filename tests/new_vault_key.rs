@@ -188,8 +188,10 @@ fn an_entry_that_can_not_be_read_stops_everything() {
 // Interruptions.
 
 const BIG: usize = 2_000_000;
-/// In blocks of 512 bytes: stops a `BIG` write after 1 MiB.
-const PARTIAL: u32 = 2048;
+/// Stops a `BIG` write after 512 KiB or 1 MiB, because a block has 512 bytes, or 1024 in the `sh` of
+/// macOS. The other entries are smaller than that.
+const PARTIAL: u32 = 1024;
+const _: () = assert!(PARTIAL as usize * 1024 < BIG);
 
 /// The first and the last one of these are small, and `web/prod` is `BIG`.
 struct Large {
