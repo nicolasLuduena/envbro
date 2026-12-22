@@ -1,3 +1,5 @@
+# Verification
+
 ## Protected paths
 
 - `tests/support/mod.rs`
@@ -24,3 +26,4 @@
 - `tests/fingerprint_locking.rs`
 - `tests/fingerprint_setup.rs`
 - `tests/fingerprint_guide.rs`
+- `tests/install.rs`

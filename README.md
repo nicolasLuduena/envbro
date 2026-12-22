@@ -20,7 +20,19 @@ Tired of juggling multiple environment files? EnvBro is here to help! This CLI (
 **Installation**
 ---------------
 
-To get started, you can install `envbro` using Cargo:
+On Linux and macOS (x86_64 and arm64):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/nicolasLuduena/envbro/main/install.sh | sh
+```
+
+This downloads the latest [release](https://github.com/nicolasLuduena/envbro/releases), verifies its checksum and installs `envbro` into `~/.local/bin`, without `sudo`. To pick a version or a directory, set these for `sh`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/nicolasLuduena/envbro/main/install.sh | ENVBRO_VERSION=<version> ENVBRO_INSTALL_DIR=~/bin sh
+```
+
+On any other platform, or to build it yourself, use Cargo:
 
 ```bash
 cargo install envbro
