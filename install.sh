@@ -42,17 +42,20 @@ detect_target() {
     say "$cpu-$platform"
 }
 
-# download <url> <file>
+# download <url> <file> <maximum bytes>
 download() {
-    case "$1" in
+    url=$1
+    file=$2
+    # Before 8.4, curl only applies this to a size that the server announces.
+    set -- --max-filesize "$3"
+    case "$url" in
         [Hh][Tt][Tt][Pp]:*) ;;
         # Never follow a redirect to plain HTTP.
         *) set -- "$@" --proto-redir '=https' ;;
     esac
-    url=$1
-    file=$2
-    shift 2
-    curl -fsSL --retry 3 "$@" -o "$file" "$url" ||
+    # Gives up on a server that stays below 1000 bytes per second for 30 seconds. No --retry, which
+    # would wait for as long as a busy server asks to.
+    curl -fsSL --connect-timeout 30 --speed-limit 1000 --speed-time 30 "$@" -o "$file" "$url" ||
         fail "could not download $url. With Rust installed, you can build envbro instead: cargo install envbro"
 }
 
@@ -69,8 +72,17 @@ sha256() {
 
 # verify <file> <asset> <checksum file>
 verify() {
+    [ "$(wc -c <"$3")" -le "$max_sums_bytes" ] ||
+        fail "the release's checksum file is too big, nothing was installed"
     expected=$(awk -v asset="$2" '$2 == asset { print $1 }' "$3")
     [ -n "$expected" ] || fail "the release has no checksum for $2, nothing was installed"
+    # Not printed, it could be anything. The digits are spelled out because a range such as a-f
+    # can match other letters in some locales.
+    case "$expected" in
+        *[!0123456789abcdef]*) expected= ;;
+    esac
+    [ "${#expected}" -eq 64 ] ||
+        fail "the release has no valid checksum for $2, nothing was installed"
     actual=$(sha256 "$1")
     [ -n "$actual" ] || fail "could not verify $2, nothing was installed"
     [ "$actual" = "$expected" ] ||
@@ -87,6 +99,11 @@ main() {
     asset="envbro-$target"
 
     releases=${ENVBRO_RELEASES_URL:-https://github.com/nicolasLuduena/envbro/releases}
+    case "$releases" in
+        *://*) ;;
+        # curl would use plain HTTP.
+        *) releases=https://$releases ;;
+    esac
     if [ -n "${ENVBRO_VERSION:-}" ]; then
         base="${releases%/}/download/v${ENVBRO_VERSION#v}"
     else
@@ -106,8 +123,9 @@ main() {
     tmp=$(mktemp -d)
 
     say "Downloading $asset"
-    download "$base/SHA256SUMS" "$tmp/SHA256SUMS"
-    download "$base/$asset" "$tmp/$asset"
+    max_sums_bytes=1000000
+    download "$base/SHA256SUMS" "$tmp/SHA256SUMS" "$max_sums_bytes"
+    download "$base/$asset" "$tmp/$asset" 1000000000
     verify "$tmp/$asset" "$asset" "$tmp/SHA256SUMS"
 
     mkdir -p -- "$dir" || fail "could not create $dir, choose another one with ENVBRO_INSTALL_DIR"
@@ -119,8 +137,10 @@ main() {
         fail "could not write to $dir, choose another one with ENVBRO_INSTALL_DIR"
     cat "$tmp/$asset" >"$staged"
     chmod 755 "$staged"
-    version=$("$staged" --version </dev/null) ||
+    # Through a file, because $(...) also waits for anything that envbro leaves running.
+    "$staged" --version </dev/null >"$tmp/version" ||
         fail "$asset does not run on this machine, nothing was installed"
+    version=$(cat "$tmp/version")
     mv -f "$staged" "$dir/envbro"
     staged=
 
