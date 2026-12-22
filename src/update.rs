@@ -35,7 +35,7 @@ pub fn run() -> Result<()> {
         .ok()
         .filter(|url| !url.is_empty())
         .unwrap_or_else(|| RELEASES_URL.into());
-    if !releases.contains("://") {
+    if !has_scheme(&releases) {
         // curl would use plain HTTP.
         releases.insert_str(0, "https://");
     }
@@ -147,6 +147,14 @@ fn private_tempdir() -> io::Result<tempfile::TempDir> {
     #[cfg(unix)]
     builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
     builder.tempdir()
+}
+
+/// Whether `url` starts with a scheme. A `://` further on, as in `example.com/https://…`, is part of
+/// the path.
+fn has_scheme(url: &str) -> bool {
+    let is_scheme_char = |c: char| c.is_ascii_alphanumeric() || "+.-".contains(c);
+    url.split_once("://")
+        .is_some_and(|(scheme, _)| !scheme.is_empty() && scheme.chars().all(is_scheme_char))
 }
 
 /// Reads the version from where `<releases>/latest` redirects to: `<releases>/tag/v<version>`, or

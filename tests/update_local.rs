@@ -195,21 +195,25 @@ fn says_that_curl_is_missing() {
         .stderr(predicate::str::contains("could not run curl"));
 }
 
-/// Without a scheme, curl would use plain HTTP.
+/// Without a scheme, curl would use plain HTTP. One later in the URL, as in the address of a proxy
+/// for GitHub, doesn't count.
 #[test]
 fn a_releases_url_without_a_scheme_means_https() {
-    let sandbox = Sandbox::new();
-    sandbox
-        .update_with_fake_curl(&[("ENVBRO_RELEASES_URL", "example.test/releases")])
-        .failure();
-    let calls = sandbox.curl_calls();
-    assert_eq!(calls.len(), 3, "{calls:?}");
-    for call in calls {
-        assert!(
-            call.contains("--url https://example.test/releases/"),
-            "{call}"
-        );
-        assert!(call.contains("--proto-redir =https"), "{call}");
+    for url in [
+        "example.test/releases",
+        "example.test:8443/releases",
+        "example.test/https://github.com/nicolasLuduena/envbro/releases",
+    ] {
+        let sandbox = Sandbox::new();
+        sandbox
+            .update_with_fake_curl(&[("ENVBRO_RELEASES_URL", url)])
+            .failure();
+        let calls = sandbox.curl_calls();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        for call in calls {
+            assert!(call.contains(&format!("--url https://{url}/")), "{call}");
+            assert!(call.contains("--proto-redir =https"), "{call}");
+        }
     }
 }
 
