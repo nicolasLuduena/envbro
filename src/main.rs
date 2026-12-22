@@ -7,6 +7,7 @@ use envbro::name::{Key, Name, SecretName};
 use envbro::vault::{UnlockedVault, Vault};
 use secrecy::SecretString;
 use std::ffi::OsString;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -124,7 +125,7 @@ enum Commands {
     /// Prints the guide for agents, or the help of a command
     Help {
         /// Command to print the help of, instead of the guide
-        command: Option<String>,
+        command: Option<OsString>,
         /// Print the guide as a SKILL.md file, for agents that support skills
         #[arg(long, conflicts_with = "command")]
         skill: bool,
@@ -155,7 +156,7 @@ fn main() -> Result<ExitCode> {
     if let Commands::Help { command, skill } = cli.command {
         if let Some(command) = command {
             // Always an error, which is how clap returns the help.
-            if let Err(e) = parse_args(["envbro".into(), command.into(), "--help".into()]) {
+            if let Err(e) = parse_args(["envbro".into(), command, "--help".into()]) {
                 e.exit();
             }
         } else {
@@ -322,6 +323,12 @@ fn create(vault: &Vault) -> Result<UnlockedVault> {
 fn read_passphrase(for_new_vault: bool) -> Result<SecretString> {
     if let Ok(passphrase) = std::env::var("ENVBRO_PASSPHRASE") {
         return Ok(passphrase.into());
+    }
+    // Where the question would go.
+    if !std::io::stderr().is_terminal() {
+        bail!(
+            "ENVBRO_PASSPHRASE is not set, and there is no terminal to ask for the passphrase at"
+        );
     }
     let prompt = if for_new_vault {
         dialoguer::Password::new()

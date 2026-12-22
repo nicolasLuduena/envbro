@@ -626,6 +626,13 @@ fn read_value(key: &Key) -> Result<Zeroizing<String>> {
         || anyhow!("The value is longer than {max_len} bytes, the most that {key} can have");
     let stdin = std::io::stdin();
     let mut value = if stdin.is_terminal() {
+        // Where the question would go.
+        if !std::io::stderr().is_terminal() {
+            bail!(
+                "Can't ask for the value of {key}, because stderr is not a terminal. Give it on \
+                 stdin"
+            );
+        }
         let prompt = Password::new().with_prompt(format!("Value of {key}"));
         Zeroizing::new(prompt.interact()?)
     } else {
