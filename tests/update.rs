@@ -418,6 +418,18 @@ impl Machine {
     }
 
     fn run_for(&self, limit: Duration, binary: &Path, url: &str, args: &[&str]) -> Outcome {
+        self.feed(limit, binary, url, args, "")
+    }
+
+    /// Runs `binary` with `input` on stdin.
+    fn feed(
+        &self,
+        limit: Duration,
+        binary: &Path,
+        url: &str,
+        args: &[&str],
+        input: &str,
+    ) -> Outcome {
         let dir = binary.parent().unwrap().to_path_buf();
         let path = std::iter::once(dir).chain(SYSTEM_DIRS.map(PathBuf::from));
         let output = Command::new(binary)
@@ -433,6 +445,7 @@ impl Machine {
             .env("https_proxy", "http://127.0.0.1:9")
             .env("HTTPS_PROXY", "http://127.0.0.1:9")
             .envs(self.vars.iter().map(|(name, value)| (name, value)))
+            .write_stdin(input)
             .timeout(limit)
             .output()
             .unwrap();
@@ -441,6 +454,22 @@ impl Machine {
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         }
+    }
+
+    /// Checks the value of a key in `project/dev`. `envbro run` masks values in what a command prints,
+    /// so the command compares it, also with a wrong one to show that it does.
+    #[track_caller]
+    fn assert_value(&self, binary: &Path, releases_url: &str, key: &str, value: &str) {
+        let script =
+            format!("if [ \"${key}\" = \"$1\" ]; then echo same; else echo different; exit 1; fi");
+        let run = ["run", "project/dev", "--", "sh", "-c", &script, "sh"];
+        let compare = |with: &str| self.run(binary, releases_url, &[&run[..], &[with]].concat());
+        let right = compare(value);
+        assert!(right.success, "{key} has another value\n{right}");
+        assert_eq!(right.stdout, "same\n", "{right}");
+        let wrong = compare(&format!("not {value}"));
+        assert!(!wrong.success, "{key} has any value\n{wrong}");
+        assert_eq!(wrong.stdout, "different\n", "{wrong}");
     }
 
     #[track_caller]
@@ -959,26 +988,61 @@ fn needs_neither_the_vault_nor_the_passphrase() {
 fn no_other_command_contacts_the_server() {
     let mut machine = Machine::new();
     let binary = machine.install_default();
-    machine.vars = vec![("ENVBRO_PASSPHRASE", "testpass".to_string())];
+    // `lock` ends the background process that belongs to this directory.
+    let runtime_dir = machine.path("run");
+    fs::create_dir(&runtime_dir).unwrap();
+    fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    machine.vars = vec![
+        ("ENVBRO_PASSPHRASE", "testpass".to_string()),
+        ("XDG_RUNTIME_DIR", runtime_dir.to_str().unwrap().to_string()),
+    ];
     let source = machine.path("home/.env.test");
     fs::write(&source, "FOO=bar").unwrap();
     let path = format!("--path={}", source.display());
 
     let server = Server::new(&[Release::new(&newer())]);
-    for (args, output) in [
-        (&["--version"][..], CURRENT),
-        (&["--help"], "register"),
-        (&["register", "project", "dev", &path], "registered"),
-        (&["list"], "dev"),
-        (&["show", "project", "dev"], "FOO=bar"),
-        (&["set", "project", "dev"], "dev set"),
-        (&["rm", "project", "dev", "--force"], "Removed"),
-    ] {
-        let outcome = machine.run(&binary, &server.url, args);
-        assert!(outcome.success, "{args:?} failed\n{outcome}");
+    let check = |args: &[&str], input: &str, succeeds: bool, output: &str| {
+        let outcome = machine.feed(TIMEOUT, &binary, &server.url, args, input);
+        assert_eq!(outcome.success, succeeds, "{args:?}\n{outcome}");
         let said = outcome.stdout.contains(output) || outcome.stderr.contains(output);
         assert!(said, "{args:?} did not say {output}\n{outcome}");
+    };
+    let works = |args: &[&str], output: &str| check(args, "", true, output);
+
+    works(&["--version"], CURRENT);
+    works(&["--help"], "register");
+    works(&["help"], "envbro find");
+    works(&["help", "run"], "Usage: envbro run");
+    let register = [
+        "register",
+        "project",
+        "dev",
+        &path,
+        "--describe=FOO=greeting",
+    ];
+    works(&register, "registered");
+    works(&["list"], "dev");
+    let add = ["add", "project/dev", "TOKEN", "--description=deploying"];
+    check(&add, "s3cret", true, "TOKEN");
+    machine.assert_value(&binary, &server.url, "FOO", "bar");
+    machine.assert_value(&binary, &server.url, "TOKEN", "s3cret");
+    works(&["find", "deploying"], "TOKEN");
+    let describe = ["describe", "project/dev", "TOKEN", "--account=octocat"];
+    works(&describe, "TOKEN");
+    works(&["find", "octocat"], "TOKEN");
+    // There is no terminal here.
+    check(&["show", "project", "dev"], "", false, "terminal");
+    works(&["set", "project", "dev"], "dev set");
+    let written = fs::read_to_string(machine.path("cwd/.env.test")).unwrap();
+    assert!(written.contains("FOO=bar"), "set wrote {written:?}");
+    if cfg!(target_os = "linux") {
+        works(&["lock"], "Nothing to lock");
+    } else {
+        check(&["lock"], "", false, "only works on Linux");
     }
+    works(&["rm", "project", "dev", "--force"], "Removed");
+    works(&["list"], "No projects found");
+
     // Leaves time for a request from the background.
     thread::sleep(Duration::from_secs(1));
     assert_eq!(server.requests(), Vec::<String>::new());
@@ -1008,12 +1072,17 @@ fn the_vault_still_works_after_a_failed_update() {
     let path = format!("--path={}", source.display());
 
     let server = Server::new(&[Release::tampered(&newer())]);
-    let registered = machine.run(&binary, &server.url, &["register", "project", "dev", &path]);
+    let register = [
+        "register",
+        "project",
+        "dev",
+        &path,
+        "--describe=FOO=greeting",
+    ];
+    let registered = machine.run(&binary, &server.url, &register);
     assert!(registered.success, "{registered}");
     machine.refuses(&binary, &server.url);
-    let shown = machine.run(&binary, &server.url, &["show", "project", "dev"]);
-    assert!(shown.success, "{shown}");
-    assert!(shown.stdout.contains("FOO=bar"), "{shown}");
+    machine.assert_value(&binary, &server.url, "FOO", "bar");
 }
 
 // ---------------------------------------------------------------------------------------------
