@@ -125,7 +125,7 @@ You need a desktop session with polkit and a polkit agent, which is what shows t
 
 **`envbro setup`** installs one file, a polkit policy for your user in `/usr/share/polkit-1/actions`. It shows you the file and the `sudo` command first, and never runs envbro itself as root. You don't have to repeat it when you update envbro. `envbro setup --undo` removes the file again and locks the vault.
 
-**`envbro unlock`** starts a background process that keeps the vault's key in its memory. Other envbro commands ask this process, and it asks you. It never gives the key away, only what you have approved:
+**`envbro unlock`** has to run in a terminal that you opened on the desktop, not over SSH or in a `tmux` that was started elsewhere. Otherwise the prompts have nowhere to appear. It starts a background process that keeps the vault's key in its memory. Other envbro commands ask this process, and it asks you. It never gives the key away, only what you have approved:
 
 | Command | How often it asks |
 | --- | --- |
@@ -154,6 +154,8 @@ The key is gone, and the passphrase is needed again:
 * when you log out or restart, or when the compositor or logind ends,
 * after `envbro lock`, and when the background process ends for any other reason.
 
+`envbro lock` finds the background process whatever other programs have done to its socket. But run it outside of containers: inside one it may not see a process that runs outside, and then it says that the vault is locked although it isn't.
+
 envbro notices that the screen locks in one of two ways:
 
 * The compositor says so. Hyprland does, with any lock screen, which includes Omarchy.
@@ -166,7 +168,8 @@ If the compositor doesn't offer it, `envbro unlock` prints a warning. Then let w
 * Malware that runs as your user. For example, it can:
   * wait until you approve something, and read the secret from the command that gets it,
   * replace envbro, or take the place of its background process, which then gets the value that you type for `envbro add`,
-  * register a polkit agent of its own, which shows you another text than envbro's.
+  * register a polkit agent of its own, which shows you another text than envbro's,
+  * make so many requests that your own ones have to wait or fail.
 * Root, and polkit rules that root has set. envbro refuses if polkit approves something without asking you.
 
 The key itself is locked in memory, so it doesn't get into the swap. The background process writes no core dumps, and your other processes can't read its memory. If the system doesn't allow this, `envbro unlock` fails. Values and the passphrase are only in its memory for a moment and are wiped after that, but that part of its memory isn't kept out of the swap. The same goes for the key while a vault from an older version is upgraded, which happens once. Internal values of the cipher that are derived from the key aren't all wiped before the process ends.

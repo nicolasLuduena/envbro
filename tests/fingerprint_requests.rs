@@ -7,15 +7,21 @@ mod desktop;
 mod support;
 
 use desktop::*;
+use rustix::io::Errno;
+use rustix::net::{bind, connect, listen, socket_with};
+use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::symlink;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
-use support::{copy_dir, data_snapshot, text};
+use support::{copy_dir, data_snapshot, text, PASS};
 
 /// A program that knows how envbro talks to its background process.
 struct Client(BufReader<UnixStream>);
@@ -329,6 +335,107 @@ fn a_prompt_never_follows_another_one_at_once() {
     assert!(ended.elapsed() < Duration::from_secs(6), "too late");
 }
 
+/// With a rule on this machine that makes polkit remember approvals, another program of the user can
+/// get one for the background process, about whatever it says.
+#[test]
+fn an_approval_that_another_program_got_from_polkit_does_not_count() {
+    let d = Desktop::new();
+    let background = d.unlock(&[]);
+    d.sim.set(Polkit::AsksAndKeeps);
+    drop(Client::approved(&d, json!({"Show": "web/dev"})));
+    // Has to wait now, because a prompt has just ended.
+    let mut client = Client::new(&d);
+    client.send(&request(&d.sb.vault(), 1, json!({"Show": "web/prod"})));
+    thread::sleep(Duration::from_millis(300));
+
+    let address = d.env["ENVBRO_TEST_SYSTEM_BUS"].as_str();
+    let bus = zbus::blocking::connection::Builder::address(address)
+        .and_then(|builder| builder.build())
+        .unwrap();
+    let dbus = zbus::blocking::fdo::DBusProxy::new(&bus).unwrap();
+    let mut names = dbus.list_names().unwrap().into_iter();
+    let is_background = |name: &zbus::names::OwnedBusName| {
+        let pid = dbus.get_connection_unix_process_id(name.as_ref());
+        name.starts_with(':') && pid.is_ok_and(|pid| pid as i32 == background.process.pid)
+    };
+    let name = names.find(is_background).unwrap();
+    thread::spawn(move || {
+        let subject = HashMap::from([("name", zbus::zvariant::Value::from(name.as_str()))]);
+        let details = HashMap::from([("polkit.message", "something harmless")]);
+        let request = (("system-bus-name", subject), action(), details, 1u32, "x");
+        let _ = bus.call_method(
+            Some("org.freedesktop.PolicyKit1"),
+            "/org/freedesktop/PolicyKit1/Authority",
+            Some("org.freedesktop.PolicyKit1.Authority"),
+            "CheckAuthorization",
+            &request,
+        );
+    });
+    let harmless = d.prompt_or(|| false).unwrap();
+    assert_eq!(harmless.text, "something harmless");
+    harmless.answer(Answer::Approve);
+
+    let prompt = d.prompt_or(|| false).unwrap();
+    assert!(prompt.text.contains("web/prod"), "{}", prompt.text);
+    prompt.answer(Answer::Dismiss);
+    assert_error(&client.receive(), "declined");
+}
+
+/// The user's no to one command says nothing about another one.
+#[test]
+fn other_commands_that_were_refused_allow_nothing() {
+    let register = "register web new --path new.env --describe NEW=x";
+    let others = [
+        "set web dev",
+        "add web/dev NEW --description x",
+        "describe web/dev TOKEN --description x",
+        "rm web dev -f",
+        register,
+    ];
+    // Side by side, because the pauses get longer.
+    thread::scope(|scope| {
+        for other in others {
+            scope.spawn(move || {
+                let d = Desktop::new();
+                d.unlock(&["--reuse-approval", "5"]);
+                fs::write(d.path("src/new.env"), "NEW=x").unwrap();
+                for args in [other, "run web/dev -- touch ran", "find"] {
+                    let args: Vec<_> = args.split(' ').collect();
+                    let out = d.ask(&args, Answer::Dismiss).1;
+                    assert_refused(&out, "declined");
+                }
+                assert!(!d.path("src/ran").exists(), "{other}");
+            });
+        }
+    });
+}
+
+/// With the passphrase, nobody is asked, so nothing is checked earlier than ever.
+#[test]
+fn the_background_process_changes_no_errors_of_commands_with_a_passphrase() {
+    let d = Desktop::new();
+    d.unlock(&[]);
+    for (args, error) in [
+        (&["add", "web/dev", "TOKEN"][..], "already has a value"),
+        (&["describe", "web/none", "TOKEN"], "Environment not found"),
+        (&["rm", "web", "none"], "Environment not found"),
+    ] {
+        assert_refused(&d.with_passphrase(args), error);
+    }
+}
+
+#[test]
+fn without_a_polkit_agent_the_error_says_where_to_unlock() {
+    let d = Desktop::new();
+    d.unlock(&[]);
+    d.sim.set(Polkit::HasNoAgent);
+    let (_, out) = d.approve(&["find"]);
+    assert_refused(
+        &out,
+        "`envbro unlock` in a terminal that was opened on the desktop",
+    );
+}
+
 #[test]
 fn a_command_that_cannot_succeed_does_not_ask() {
     let d = Desktop::new();
@@ -455,6 +562,166 @@ fn lock_works_whatever_happened_to_the_files() {
     assert!(first.process.is_gone(Duration::ZERO), "two of them");
 }
 
+/// A socket whose queue is full: connecting to it takes forever.
+fn never_accepts(path: &Path) -> Vec<OwnedFd> {
+    let address = SocketAddrUnix::new(path).unwrap();
+    let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
+    let new = || socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None).unwrap();
+    let mut sockets = vec![new()];
+    bind(&sockets[0], &address).unwrap();
+    listen(&sockets[0], 0).unwrap();
+    loop {
+        sockets.push(new());
+        match connect(sockets.last().unwrap(), &address) {
+            Err(Errno::AGAIN) => return sockets,
+            connected => connected.unwrap(),
+        }
+        assert!(sockets.len() < 1000, "never full");
+    }
+}
+
+/// Another program of the user, which listens at this path.
+fn start_listening(path: &Path) -> Running {
+    let script = "import socket, sys, time\n\
+                  s = socket.socket(socket.AF_UNIX)\n\
+                  s.bind(sys.argv[1])\n\
+                  s.listen()\n\
+                  time.sleep(600)\n";
+    let mut cmd = Command::new("python3");
+    cmd.args(["-c", script]).arg(path);
+    let program = spawn(cmd, "");
+    let started = Instant::now();
+    while UnixStream::connect(path).is_err() {
+        assert!(started.elapsed() < PATIENCE, "didn't start");
+        thread::sleep(Duration::from_millis(20));
+    }
+    program
+}
+
+/// Where commands reach the background process, any program of the user can put something else.
+#[test]
+fn lock_and_unlock_work_whatever_is_in_place_of_the_socket() {
+    thread::scope(|scope| {
+        for planted in ["full queue", "link to one", "other program", "pipe", "file"] {
+            scope.spawn(move || assert_locks_despite(planted));
+        }
+    });
+}
+
+#[track_caller]
+fn assert_locks_despite(planted: &str) {
+    let d = Desktop::new();
+    let socket = d.socket();
+    let elsewhere = d.path("src/other.sock");
+    let background = d.unlock(&[]);
+    fs::remove_file(&socket).unwrap();
+    let mut full = vec![];
+    let mut other = None;
+    match planted {
+        "full queue" => full = never_accepts(&socket),
+        "link to one" => full = never_accepts(&elsewhere),
+        "other program" => other = Some(start_listening(&elsewhere)),
+        "pipe" => {
+            let made = Command::new("mkfifo").arg(&socket).status().unwrap();
+            assert!(made.success());
+        }
+        _ => fs::write(&socket, "").unwrap(),
+    }
+    if fs::exists(&elsewhere).unwrap() {
+        symlink(&elsewhere, &socket).unwrap();
+    }
+
+    let started = Instant::now();
+    let out = d.start(&["lock"]).finish();
+    assert!(out.status.success(), "{planted}: {out:?}");
+    assert!(started.elapsed() < Duration::from_secs(6), "{planted}");
+    assert!(background.process.is_gone(Duration::ZERO), "{planted}");
+    // The other program could answer, but doesn't.
+    if other.is_none() {
+        d.assert_locked();
+    }
+    // It gets replaced.
+    d.unlock(&[]);
+    assert!(d.asks(&["run", "web/dev", "--", "true"]), "{planted}");
+    assert!(!other.is_some_and(|mut o| o.is_done()), "it was ended");
+    drop(full);
+}
+
+/// Like `d.command(args)`, but where `unshare` with these options puts it. `None` if this machine
+/// doesn't let users do that.
+fn command_apart(d: &Desktop, options: &str, args: &[&str]) -> Option<Command> {
+    let mut cmd = Command::new("unshare");
+    cmd.args(options.split(' '));
+    let is_allowed = Command::new("unshare")
+        .args(options.split(' '))
+        .arg("true")
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if !is_allowed {
+        eprintln!("skipped: unshare {options} isn't allowed here");
+        return None;
+    }
+    let inner = d.command(args);
+    cmd.arg(inner.get_program()).args(inner.get_args());
+    cmd.env_clear().current_dir(d.path("src"));
+    cmd.env("PATH", "/usr/bin:/bin");
+    for (name, value) in inner.get_envs() {
+        if let Some(value) = value {
+            cmd.env(name, value);
+        }
+    }
+    Some(cmd)
+}
+
+#[test]
+fn lock_works_from_another_network_namespace() {
+    let d = Desktop::new();
+    let Some(cmd) = command_apart(&d, "--user --map-root-user --net", &["lock"]) else {
+        return;
+    };
+    let background = d.unlock(&[]);
+    fs::remove_file(d.socket()).unwrap();
+    let out = spawn(cmd, "").finish();
+    assert!(out.status.success(), "{out:?}");
+    assert!(background.process.is_gone(Duration::ZERO), "still there");
+}
+
+#[test]
+fn lock_says_so_if_the_background_process_is_outside_its_container() {
+    let d = Desktop::new();
+    let apart = "--user --map-root-user --pid --fork";
+    for (options, words) in [
+        ("--mount-proc", "runs outside this container"),
+        ("--kill-child", "processes of this container"),
+    ] {
+        let options = format!("{apart} {options}");
+        let Some(cmd) = command_apart(&d, &options, &["lock"]) else {
+            return;
+        };
+        let background = d.unlock(&[]);
+        let out = spawn(cmd, "").finish();
+        assert_refused(&out, words);
+        assert!(!text(&out).contains("vault is locked"), "{out:?}");
+        assert!(!background.process.is_gone(Duration::ZERO), "{options}");
+        assert!(d.start(&["lock"]).finish().status.success());
+        assert!(background.process.is_gone(Duration::ZERO), "{options}");
+    }
+}
+
+#[test]
+fn unlock_does_not_wait_forever_for_another_one() {
+    let d = Desktop::new();
+    let dir = fs::File::open(d.path("run")).unwrap();
+    dir.lock().unwrap();
+    let mut terminal = d.terminal(&["unlock"]);
+    assert!(terminal.waits(), "{}", terminal.seen());
+    terminal.enter(PASS);
+    let (status, printed) = terminal.exit();
+    assert!(!status.success(), "{printed}");
+    assert!(printed.contains("XDG_RUNTIME_DIR"), "{printed}");
+    d.assert_locked();
+}
+
 /// By an envbro that is newer than the background process.
 #[test]
 fn a_vault_with_a_newer_format_has_to_be_unlocked_again() {
@@ -527,6 +794,38 @@ fn a_client_cannot_take_its_time_or_send_a_lot_before_an_approval() {
     let sent = big.0.get_ref().write_all(&vec![b' '; 4 << 20]);
     assert!(sent.is_err(), "took all of it");
     assert_error(&big.receive(), "envbro unlock");
+}
+
+/// Only what gets stored may be that long, and only a person needs time.
+#[test]
+fn a_client_cannot_take_its_time_or_send_a_lot_after_an_approval_to_read() {
+    thread::scope(|scope| {
+        for purpose in [json!("Find"), json!({"Use": "web/dev"})] {
+            scope.spawn(move || assert_reads_soon(&purpose));
+        }
+    });
+}
+
+#[track_caller]
+fn assert_reads_soon(purpose: &Value) {
+    let d = Desktop::new();
+    d.unlock(&["--reuse-approval", "5"]);
+    drop(Client::approved(&d, purpose.clone()));
+    // Without another touch.
+    let approved = || {
+        let mut client = Client::new(&d);
+        let reply = client.ask(&request(&d.sb.vault(), 1, purpose.clone()));
+        assert_eq!(reply, json!({"Ok": "Approved"}));
+        client
+    };
+    let mut idle = approved();
+    let big = approved();
+    let started = Instant::now();
+    let sent = big.0.get_ref().write_all(&vec![b' '; 4 << 20]);
+    assert!(sent.is_err(), "{purpose}: took all of it");
+    assert_error(&idle.receive(), "took too long");
+    assert_eq!(idle.receive(), Value::Null);
+    assert!(started.elapsed() < Duration::from_secs(8), "{purpose}");
 }
 
 /// Or an agent may go on asking. A frozen test checks the other errors.

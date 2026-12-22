@@ -20,6 +20,10 @@ pub fn connect(_: &Vault, _: &Purpose) -> Result<Option<Client>> {
     Ok(None)
 }
 
+pub fn is_running() -> bool {
+    false
+}
+
 pub fn is_set_up() -> bool {
     false
 }

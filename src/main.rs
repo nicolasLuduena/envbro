@@ -242,26 +242,35 @@ fn main() -> Result<ExitCode> {
             key,
             info,
             force,
-        } => commands::add(
-            commands::AddArgs {
+        } => {
+            let args = commands::AddArgs {
                 project: &secret.project,
                 env: &secret.env,
                 key: &key,
                 info,
                 force,
-            },
-            || open_if_exists(&vault, Purpose::Add(secret.clone(), key.clone())),
-            || create(&vault),
-        ),
-        Commands::Describe { secret, key, info } => commands::describe(
-            commands::DescribeArgs {
+            };
+            let value = match will_ask(&vault)? {
+                true => commands::before_add(&args)?,
+                false => None,
+            };
+            let purpose = Purpose::Add(secret.clone(), key.clone());
+            let opened = open_if_exists(&vault, purpose)?;
+            commands::add(args, value, opened, || create(&vault))
+        }
+        Commands::Describe { secret, key, info } => {
+            let args = commands::DescribeArgs {
                 project: &secret.project,
                 env: &secret.env,
                 key: &key,
                 info,
-            },
-            || open(&vault, Purpose::Describe(secret.clone(), key.clone())),
-        ),
+            };
+            if will_ask(&vault)? {
+                commands::before_describe(&args)?;
+            }
+            let purpose = Purpose::Describe(secret.clone(), key.clone());
+            commands::describe(args, &open(&vault, purpose)?)
+        }
         Commands::Set {
             project,
             env,
@@ -283,36 +292,35 @@ fn main() -> Result<ExitCode> {
         } => {
             // Before asking for the passphrase.
             let env_file = commands::read_env_file(&path)?;
-            commands::register(
-                commands::RegisterArgs {
-                    project: &project,
-                    env: &env,
-                    descriptions: describe.into_iter().collect(),
-                    force,
-                },
-                &env_file,
-                || {
-                    let secret = secret(&project, &env);
-                    open_if_exists(&vault, Purpose::Register { secret, force })
-                },
-                || create(&vault),
-            )
+            let args = commands::RegisterArgs {
+                project: &project,
+                env: &env,
+                descriptions: describe.into_iter().collect(),
+                force,
+            };
+            if will_ask(&vault)? {
+                commands::before_register(&args, &env_file)?;
+            }
+            let secret = secret(&project, &env);
+            let opened = open_if_exists(&vault, Purpose::Register { secret, force })?;
+            commands::register(args, &env_file, opened, || create(&vault))
         }
         Commands::Rm {
             project,
             env,
             force,
-        } => commands::remove(
-            commands::RmArgs {
+        } => {
+            let args = commands::RmArgs {
                 project: &project,
                 env: &env,
                 force,
-            },
-            || {
-                let secret = secret(&project, &env);
-                open(&vault, Purpose::Remove { secret, force })
-            },
-        ),
+            };
+            if will_ask(&vault)? {
+                commands::before_remove(&args)?;
+            }
+            let secret = secret(&project, &env);
+            commands::remove(args, &open(&vault, Purpose::Remove { secret, force })?)
+        }
         Commands::List { project } => commands::list(
             commands::ListArgs {
                 project: project.as_deref(),
@@ -360,13 +368,23 @@ fn secret(project: &Name, env: &Name) -> SecretName {
     }
 }
 
+/// Whether [`open`] will ask the background process, and so the user. If that one has unlocked another
+/// vault, it says so instead.
+fn will_ask(vault: &Vault) -> Result<bool> {
+    Ok(!has_passphrase() && vault.exists()? && keeper::is_running())
+}
+
+fn has_passphrase() -> bool {
+    std::env::var_os("ENVBRO_PASSPHRASE").is_some()
+}
+
 /// With `ENVBRO_PASSPHRASE`, or else with the user's approval if the vault is unlocked, or else with
 /// the passphrase that the user types.
 fn open(vault: &Vault, purpose: Purpose) -> Result<OpenVault> {
     if !vault.exists()? {
         bail!("Environment not found");
     }
-    if std::env::var_os("ENVBRO_PASSPHRASE").is_none() {
+    if !has_passphrase() {
         if let Some(client) = keeper::connect(vault, &purpose)? {
             return Ok(OpenVault::InBackground(client));
         }

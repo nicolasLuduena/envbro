@@ -1,25 +1,28 @@
 //! The background process: holds the key, and serves other envbro processes.
 
 use super::approval::{connect_to_bus, Approvals, Stored};
-use super::wire::{peer, receive, receive_line, runtime_dir, send, socket_path, Until};
-use super::wire::{Access, Failure, Reply, Request, MAX_MESSAGE, MAX_REQUEST, PROTOCOL};
+use super::wire::{self, receive, receive_line, runtime_dir, send, socket_path, Until};
+use super::wire::{Access, Failure, Peer, Reply, Request, MAX_MESSAGE, MAX_REQUEST, PROTOCOL};
 use super::{events, memory};
 use crate::access::{Purpose, Step};
 use crate::vault::{Expect, Newer, Replaced, UnlockedVault, Vault};
 use anyhow::{anyhow, bail, Context, Result};
 use rustix::event::{poll, PollFd, PollFlags};
-use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
+use rustix::fs::{flock, FlockOperation, Mode, OFlags};
+use rustix::io::Errno;
+use rustix::process::{getpid, getuid, pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
+use rustix::thread::set_name;
 use rustix::time::Timespec;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use signal_hook::consts::SIGTERM;
 use signal_hook::iterator::Signals;
-use std::fs::{self, OpenOptions, Permissions};
+use std::ffi::CString;
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{stdin, stdout, BufReader, ErrorKind};
-use std::os::linux::net::SocketAddrExt;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::sync::mpsc::{channel, Sender};
@@ -33,6 +36,11 @@ const TALK_WITHIN: Duration = Duration::from_secs(5);
 const MAX_CLIENTS: usize = 64;
 /// How long wiping the key may take. It waits while the vault is read or written.
 const FORGET_WITHIN: Duration = Duration::from_millis(500);
+
+const NOW: Timespec = Timespec {
+    tv_sec: 0,
+    tv_nsec: 0,
+};
 
 /// What `envbro unlock` tells the background process on stdin.
 #[derive(Serialize, Deserialize)]
@@ -105,7 +113,9 @@ fn unlock(start: Start) -> Result<(Background, UnixListener, Started)> {
         move || forget(&jobs)
     };
 
-    // Everything that can lock the vault is there before the key is.
+    // Everything that can lock the vault is there before the key is. `envbro lock` goes by the name.
+    let dir = open_runtime_dir()?;
+    set_name(&CString::new(process_name(&dir)?)?).context("Failed to name the process")?;
     let mut signals = Signals::new([SIGTERM])?;
     let on_signal = forget();
     thread::spawn(move || {
@@ -134,15 +144,7 @@ fn unlock(start: Start) -> Result<(Background, UnixListener, Started)> {
     result.recv()??;
 
     // Only now, so that a typo doesn't lock a vault that was unlocked before.
-    take_place()?;
-    let path = socket_path()?;
-    let _ = fs::remove_file(&path);
-    let listener = UnixListener::bind(&path)
-        .and_then(|listener| {
-            fs::set_permissions(&path, Permissions::from_mode(0o600))?;
-            Ok(listener)
-        })
-        .with_context(|| format!("Failed to open {}", path.display()))?;
+    let listener = take_place(&dir)?;
     let background = Background {
         root: start.root,
         jobs,
@@ -380,7 +382,10 @@ impl Background {
     }
 
     fn serve_client(&self, client: &UnixStream) -> Result<()> {
-        let peer = peer(client)?;
+        let peer = Peer::of(client)?;
+        if !peer.is_me() {
+            bail!("The vault belongs to another user");
+        }
         let mut messages = BufReader::new(soon(client));
         let request = receive(&mut messages, MAX_REQUEST).context(UNKNOWN_REQUEST)?;
         let Some(Request {
@@ -403,16 +408,25 @@ impl Background {
         let (reply, stored) = channel();
         self.jobs.send(Job::Look(purpose.clone(), reply))?;
         let stored = stored.recv()?.map_err(anyhow::Error::from)?;
+        let pid = peer.pid.context(
+            "Can't tell which command asks, because the background process of envbro runs in a \
+             container and the command doesn't",
+        )?;
         let is_gone = || is_gone(client);
-        let until = self.approvals.get(&purpose, stored, peer.pid, is_gone)?;
+        let until = self.approvals.get(&purpose, stored, pid, is_gone)?;
         send(soon(client), &Reply::Ok(Access::Approved))?;
 
+        let (max, patience) = limits(&purpose);
         let approved = Arc::new(Approved { purpose, stored });
-        messages.get_mut().end = until;
         loop {
-            let step = match receive_line(&mut messages, MAX_MESSAGE) {
+            messages.get_mut().end =
+                patience.map_or(until, |time| until.min(Instant::now() + time));
+            let step = match receive_line(&mut messages, max) {
                 Ok(Some(_)) | Err(_) if Instant::now() >= until => {
                     bail!("The user's approval is too long ago. Try again")
+                }
+                Err(_) if Instant::now() >= messages.get_ref().end => {
+                    bail!("The command took too long to say what it needs. Try again")
                 }
                 Ok(None) => return Ok(()),
                 step => step?.unwrap_or_default(),
@@ -424,6 +438,19 @@ impl Background {
             if is_last {
                 return Ok(());
             }
+        }
+    }
+}
+
+/// How long the steps may be, and how much time there is for each. Every client that is connected can
+/// take that much memory, and a place that others may need. `None` is as long as it is approved.
+fn limits(purpose: &Purpose) -> (usize, Option<Duration>) {
+    match purpose {
+        // The person may have to answer questions first.
+        Purpose::Add(..) | Purpose::Register { .. } => (MAX_MESSAGE, None),
+        Purpose::Describe(..) | Purpose::Remove { .. } => (MAX_REQUEST, None),
+        Purpose::Find | Purpose::Use(_) | Purpose::Show(_) | Purpose::Set(_) => {
+            (MAX_REQUEST, Some(TALK_WITHIN))
         }
     }
 }
@@ -443,88 +470,167 @@ fn refuse(client: &UnixStream, error: anyhow::Error) {
 /// Whether the other end is closed.
 fn is_gone(client: &UnixStream) -> bool {
     let mut fds = [PollFd::new(client, PollFlags::RDHUP)];
-    let now = Timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    poll(&mut fds, Some(&now)).is_ok_and(|ready| ready > 0)
+    poll(&mut fds, Some(&NOW)).is_ok_and(|ready| ready > 0)
 }
 
-// Only one of them at a time.
+// Only one of them at a time, and `envbro lock` has to find it whatever other programs do to the socket.
+// So the process shows by its name which runtime folder it belongs to. Nobody else can change that.
 
-/// Taken by the background process for as long as it runs. This is a name that is in no folder, so
-/// nobody can remove it or put something else in its place, and the kernel says whose it is.
-fn place() -> Result<SocketAddr> {
-    let dir = fs::canonicalize(runtime_dir()?).context("Can't find XDG_RUNTIME_DIR")?;
-    let name = [b"envbro:", dir.as_os_str().as_bytes()].concat();
-    SocketAddr::from_abstract_name(name).context("The path in XDG_RUNTIME_DIR is too long")
+/// The name of the background process that belongs to this runtime folder. Linux allows 15 bytes.
+fn process_name(dir: &File) -> Result<String> {
+    let dir = dir.metadata()?;
+    // The same however the path is written, and inside of containers that share the folder.
+    let id = dir.dev().rotate_left(16) ^ dir.ino();
+    Ok(format!("envbro-{:08x}", id as u32 ^ (id >> 32) as u32))
 }
 
-fn take_place() -> Result<()> {
-    let place = place()?;
-    for _ in 0..10 {
-        stop_running()?;
-        match UnixListener::bind_addr(&place) {
-            Ok(listener) => {
-                // Being connected says enough.
-                thread::spawn(move || listener.incoming().for_each(drop));
-                return Ok(());
-            }
-            Err(e) if e.kind() == ErrorKind::AddrInUse => {}
-            Err(e) => return Err(e).context("Failed to show that the vault is unlocked"),
+fn open_runtime_dir() -> Result<File> {
+    let dir = runtime_dir()?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let opened = rustix::fs::open(&dir, flags, Mode::empty());
+    let opened = opened.with_context(|| format!("Failed to open {}", dir.display()))?;
+    Ok(File::from(opened))
+}
+
+/// Makes this the one background process, and opens its socket.
+fn take_place(dir: &File) -> Result<UnixListener> {
+    // For as long as `dir` is open, so that two of them don't end each other.
+    let until = Instant::now() + TALK_WITHIN;
+    while let Err(e) = flock(dir, FlockOperation::NonBlockingLockExclusive) {
+        if e != Errno::WOULDBLOCK {
+            return Err(e).context("Failed to lock XDG_RUNTIME_DIR");
         }
+        if Instant::now() >= until {
+            bail!(
+                "Another `envbro unlock` is running, or another program has locked XDG_RUNTIME_DIR"
+            );
+        }
+        thread::sleep(Duration::from_millis(50));
     }
-    bail!("Another `envbro unlock` is running")
+    end_running(dir)?;
+
+    let path = socket_path()?;
+    match fs::remove_file(&path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("Failed to remove {}", path.display()));
+        }
+        _ => {}
+    }
+    UnixListener::bind(&path)
+        .and_then(|listener| {
+            fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+            Ok(listener)
+        })
+        .with_context(|| format!("Failed to open {}", path.display()))
 }
 
 /// Ends the background process, if there is one. When this returns, it is gone and its key too.
 pub fn stop_running() -> Result<()> {
-    let place = place()?;
+    end_running(&open_runtime_dir()?)
+}
+
+fn end_running(dir: &File) -> Result<()> {
+    let name = process_name(dir)?;
+    // Whatever it is busy with, it can't ignore the second one.
+    let mut signals = &[Signal::TERM, Signal::KILL][..];
+    // One more may have started in the meantime.
     for _ in 0..10 {
-        let Some(pid) = holder(&place)? else {
-            return Ok(());
-        };
-        let failed = || {
-            let pid = pid.as_raw_nonzero();
-            format!("Failed to end process {pid}, which has the vault's key")
-        };
-        let process = match pidfd_open(pid, PidfdFlags::empty()) {
-            Err(rustix::io::Errno::SRCH) => continue,
-            process => process.with_context(failed)?,
-        };
-        // Otherwise it has ended in the meantime, and another process may have its number.
-        if holder(&place)? != Some(pid) {
-            continue;
+        let running = find_running(&name).context("Can't tell whether the vault is unlocked")?;
+        if running.is_empty() {
+            return check_for_outsiders();
         }
-        // Whatever it is busy with, it can't ignore the second one.
-        let has_ended = |signal| -> Result<bool> {
-            match pidfd_send_signal(&process, signal) {
-                Err(rustix::io::Errno::SRCH) => return Ok(true),
-                sent => sent.with_context(failed)?,
+        for signal in signals {
+            for (pid, process) in &running {
+                match pidfd_send_signal(process, *signal) {
+                    Ok(()) | Err(Errno::SRCH) => {}
+                    Err(e) => return Err(e).with_context(|| failed_to_end(*pid)),
+                }
             }
-            let mut ended = [PollFd::new(&process, PollFlags::IN)];
-            let patience = Timespec::try_from(4 * FORGET_WITHIN)?;
-            Ok(poll(&mut ended, Some(&patience))? > 0)
-        };
-        if !has_ended(Signal::TERM)? && !has_ended(Signal::KILL)? {
-            bail!(failed());
+            let until = Instant::now() + 4 * FORGET_WITHIN;
+            while running.iter().any(|(_, process)| !has_ended(process)) && Instant::now() < until {
+                thread::sleep(Duration::from_millis(10));
+            }
         }
+        if let Some((pid, _)) = running.iter().find(|(_, process)| !has_ended(process)) {
+            bail!(failed_to_end(*pid));
+        }
+        // So that this doesn't take long, however many follow.
+        signals = &[Signal::KILL];
     }
     bail!("Something keeps starting background processes, so the vault may still be unlocked")
 }
 
-/// The process that has the key. Also asks at the socket that commands use, in case that one was
-/// started where the names of sockets are kept apart, as in a container.
-fn holder(place: &SocketAddr) -> Result<Option<Pid>> {
-    for socket in [
-        UnixStream::connect_addr(place),
-        UnixStream::connect(socket_path()?),
-    ] {
-        match socket {
-            Ok(socket) => return Ok(Some(peer(&socket)?.pid)),
-            Err(e) if [ErrorKind::NotFound, ErrorKind::ConnectionRefused].contains(&e.kind()) => {}
-            Err(e) => return Err(e).context("Can't tell whether the vault is unlocked"),
+fn failed_to_end(pid: Pid) -> String {
+    let pid = pid.as_raw_nonzero();
+    format!("Failed to end process {pid}, which has the vault's key")
+}
+
+/// This user's other processes with this name. If a program that isn't envbro has it, it has chosen that
+/// itself.
+fn find_running(name: &str) -> Result<Vec<(Pid, OwnedFd)>> {
+    // In a container, it may show the processes outside, whose numbers mean others here.
+    if fs::read_link("/proc/self")? != Path::new(&getpid().as_raw_nonzero().to_string()) {
+        bail!("/proc doesn't show the processes of this container");
+    }
+    let mut running = vec![];
+    for entry in fs::read_dir("/proc")? {
+        let pid = entry?.file_name().to_string_lossy().parse().ok();
+        let Some(pid) = pid.and_then(Pid::from_raw).filter(|pid| *pid != getpid()) else {
+            continue;
+        };
+        match open_if_named(pid, name) {
+            Ok(process) => running.extend(process.map(|process| (pid, process))),
+            // It has ended.
+            Err(Errno::NOENT | Errno::SRCH) => {}
+            // The others get their turn once these are gone.
+            Err(Errno::MFILE) if !running.is_empty() => break,
+            Err(e) => return Err(e.into()),
         }
     }
-    Ok(None)
+    Ok(running)
+}
+
+fn open_if_named(pid: Pid, name: &str) -> rustix::io::Result<Option<OwnedFd>> {
+    if !is_named(pid, name)? {
+        return Ok(None);
+    }
+    let process = pidfd_open(pid, PidfdFlags::empty())?;
+    // Or else another process has the number now.
+    let is_same = is_named(pid, name)? && !has_ended(&process);
+    Ok(is_same.then_some(process))
+}
+
+fn is_named(pid: Pid, name: &str) -> rustix::io::Result<bool> {
+    let status = fs::read(format!("/proc/{}/status", pid.as_raw_nonzero()));
+    let status = status.map_err(|e| Errno::from_io_error(&e).unwrap_or(Errno::IO))?;
+    let status = String::from_utf8_lossy(&status);
+    let field = |name| {
+        let mut lines = status.lines();
+        lines.find_map(|line| line.strip_prefix(name)?.split_whitespace().next())
+    };
+    let uid = getuid().as_raw().to_string();
+    Ok(field("Name:") == Some(name) && field("Uid:") == Some(&uid))
+}
+
+fn has_ended(process: &OwnedFd) -> bool {
+    let mut ended = [PollFd::new(process, PollFlags::IN)];
+    poll(&mut ended, Some(&NOW)).is_ok_and(|ready| ready > 0)
+}
+
+/// From inside a container, a background process outside can only be noticed at its socket.
+fn check_for_outsiders() -> Result<()> {
+    let path = socket_path()?;
+    // If nothing answers, or a process that this one can see, it isn't the background process.
+    let Ok(socket) = wire::connect(&path) else {
+        return Ok(());
+    };
+    let peer = Peer::of(&socket)?;
+    if peer.is_me() && peer.pid.is_none() {
+        bail!(
+            "The vault may still be unlocked: the process at {} runs outside this container. Run \
+             `envbro lock` there",
+            path.display()
+        );
+    }
+    Ok(())
 }

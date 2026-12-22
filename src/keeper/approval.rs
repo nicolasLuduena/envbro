@@ -6,7 +6,6 @@ use crate::escape::escape;
 use crate::name::SecretName;
 use anyhow::{bail, Context, Result};
 use rustix::process::Pid;
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
@@ -86,7 +85,7 @@ impl LastPrompt {
 }
 
 /// What the vault has now of what a command wants to change.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Stored {
     Nothing,
     /// The secret, but not the key.
@@ -122,12 +121,13 @@ impl Approvals {
         if let Some(until) = self.earlier(purpose) {
             return Ok(until);
         }
-        self.check_rules()?;
         last.wait();
         if is_gone() {
             bail!("The command that asked has ended");
         }
         let details = prompt(purpose, stored, &command_of(client, purpose)?, self.reuse);
+        // Only now: during the pause, another program could have got polkit to remember an approval.
+        self.check_rules(&details)?;
         let answer = self.ask(&details, is_gone);
         if !matches!(answer, Ok(Answer::NotAsked)) {
             last.ends(matches!(answer, Ok(Answer::Approved { .. })));
@@ -145,7 +145,8 @@ impl Approvals {
             }
             Answer::NotAsked => bail!(
                 "There is no polkit agent to ask the user with. Only a desktop session has one. \
-                 Without it, envbro needs ENVBRO_PASSPHRASE"
+                 Run `envbro unlock` in a terminal that was opened on the desktop. Without a \
+                 desktop, envbro needs ENVBRO_PASSPHRASE"
             ),
         }
         let now = Instant::now();
@@ -186,11 +187,11 @@ impl Approvals {
         }
     }
 
-    /// Fails if polkit answers without the user, so that its answer to a prompt says something.
-    fn check_rules(&self) -> Result<()> {
+    /// Fails if polkit answers this without the user, so that its answer to a prompt says something.
+    fn check_rules(&self, details: &Details) -> Result<()> {
         // A rule can also make polkit remember an approval, maybe more than one.
         for _ in 0..10 {
-            match check(&self.bus, &Details::new(), None)? {
+            match check(&self.bus, details, None)? {
                 Answer::Approved {
                     remembered_as: Some(id),
                 } => self.forget_approval(&id)?,

@@ -1,9 +1,9 @@
 //! The side of the commands: starts and ends the background process, and asks it.
 
 use super::background::{stop_running, Start, Started};
-use super::wire::{peer, receive, send, send_line, socket_path, to_line};
-use super::wire::{Access, Reply, Request, MAX_MESSAGE, PROTOCOL};
-use super::{setup, LOCKED};
+use super::wire::{receive, send, send_line, socket_path, to_line};
+use super::wire::{Access, Peer, Reply, Request, MAX_MESSAGE, PROTOCOL};
+use super::{setup, wire, LOCKED};
 use crate::access::{Purpose, Step};
 use crate::escape::tell;
 use crate::vault::Vault;
@@ -35,12 +35,23 @@ impl Client {
     }
 }
 
+fn reach() -> Result<UnixStream> {
+    Ok(wire::connect(&socket_path()?)?)
+}
+
+/// Whether there is a background process to ask.
+pub fn is_running() -> bool {
+    reach().is_ok()
+}
+
 /// Waits until the user has approved it. `None` if this vault isn't unlocked.
 pub fn connect(vault: &Vault, purpose: &Purpose) -> Result<Option<Client>> {
-    let Ok(socket) = socket_path().and_then(|path| Ok(UnixStream::connect(path)?)) else {
+    let Ok(socket) = reach() else {
         return Ok(None);
     };
-    peer(&socket)?;
+    if !Peer::of(&socket)?.is_me() {
+        bail!("Another user's program is at {}", socket_path()?.display());
+    }
     let client = Client(RefCell::new(BufReader::new(socket)));
     let access = client.exchange(&Request {
         protocol: PROTOCOL,

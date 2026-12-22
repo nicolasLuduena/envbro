@@ -4,11 +4,14 @@
 use crate::access::Purpose;
 use crate::vault::LostEntry;
 use anyhow::{anyhow, bail, Context, Error, Result};
+use rustix::net::{socket_with, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+use rustix::process::{getuid, Pid, Uid};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// To raise when an older background process would misunderstand a newer client.
 pub const PROTOCOL: u32 = 1;
@@ -16,6 +19,8 @@ pub const PROTOCOL: u32 = 1;
 pub const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 /// For the first message, before the user has approved anything.
 pub const MAX_REQUEST: usize = 64 * 1024;
+/// The background process takes connections right away.
+const CONNECT_WITHIN: Duration = Duration::from_secs(1);
 const TOO_LONG: &str =
     "This is too much for the background process of `envbro unlock`, which takes \
      env files of up to 32 MB. With ENVBRO_PASSPHRASE there is no such limit";
@@ -127,7 +132,7 @@ pub struct Until<'a> {
 }
 
 impl Until<'_> {
-    fn left(&self) -> io::Result<Option<std::time::Duration>> {
+    fn left(&self) -> io::Result<Option<Duration>> {
         let left = self.end.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(ErrorKind::TimedOut.into());
@@ -154,11 +159,59 @@ impl Write for Until<'_> {
     }
 }
 
-/// Who opened the other end of the socket, as the kernel says.
-pub fn peer(socket: &UnixStream) -> Result<rustix::net::UCred> {
-    let peer = rustix::net::sockopt::socket_peercred(socket)?;
-    if peer.uid != rustix::process::getuid() {
-        bail!("Another user is on the other end of the socket");
+/// The process at the other end of a socket, as the kernel says. When it was listening, that is the
+/// one that started to.
+pub struct Peer {
+    /// `None` for a process that this one can't see, because it runs outside this container.
+    pub pid: Option<Pid>,
+    pub uid: Uid,
+}
+
+impl Peer {
+    // Not with rustix, whose `Pid` can't be 0, which is what the kernel says for `None`.
+    pub fn of(socket: &UnixStream) -> io::Result<Self> {
+        let mut peer = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut size = size_of_val(&peer) as libc::socklen_t;
+        // SAFETY: the kernel writes no more than `size` bytes, and any bytes are a valid `ucred`.
+        let result = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                std::ptr::from_mut(&mut peer).cast(),
+                &mut size,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            pid: Pid::from_raw(peer.pid),
+            uid: Uid::from_raw(peer.uid),
+        })
     }
-    Ok(peer)
+
+    pub fn is_me(&self) -> bool {
+        self.uid == getuid()
+    }
+}
+
+/// Connects to whatever is at the path. That can be a socket that nobody takes connections from.
+pub fn connect(path: &Path) -> io::Result<UnixStream> {
+    let socket = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    let socket = UnixStream::from(socket);
+    // Also counts for connecting.
+    socket.set_write_timeout(Some(CONNECT_WITHIN))?;
+    rustix::net::connect(&socket, &SocketAddrUnix::new(path)?)?;
+    socket.set_write_timeout(None)?;
+    Ok(socket)
 }

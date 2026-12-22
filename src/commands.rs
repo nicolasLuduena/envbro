@@ -93,29 +93,78 @@ pub fn read_env_file(path: &Path) -> Result<EnvFile> {
     Ok(EnvFile { filename, content })
 }
 
-/// `open` returns `None` if there is no vault yet. `create` makes one, once nothing else can go wrong.
-///
-/// To open the vault, the user may have to touch the fingerprint reader. So like all commands, this
-/// one first looks for whatever will make it fail anyway. What depends on the vault has to wait, even
-/// if the background process knows it: only the user can let a command know what is stored.
+// For the background process, the user has to touch the fingerprint reader. The functions `before_*`
+// look for whatever will make the command fail anyway, and are only called before asking for that. What
+// depends on the vault has to wait, even if the background process knows it: only the user can let a
+// command know what is stored.
+
+pub fn before_register(args: &RegisterArgs<'_>, new: &EnvFile) -> Result<()> {
+    let variables = new.variables()?;
+    let keys = variables.iter().map(|v| &v.key).collect();
+    check_described(&args.descriptions, &keys)?;
+    let mut described = args.descriptions.iter();
+    if let Some((key, _)) = described.find(|(_, text)| text.trim().is_empty()) {
+        bail!("The description of {key} is empty. Say what it is for with --describe {key}=TEXT");
+    }
+    Ok(())
+}
+
+/// Returns the value, unless [`add`] has to ask questions before that one.
+pub fn before_add(args: &AddArgs<'_>) -> Result<Option<Zeroizing<String>>> {
+    let AddArgs { key, info, .. } = args;
+    if can_ask() {
+        return Ok(None);
+    }
+    if info.description.is_some() {
+        check_description(key, info, None)?;
+    } else if !args.force {
+        bail!(
+            "A new key needs --description TEXT, which says what it is for. If {key} is there \
+             already, --force replaces its value"
+        );
+    }
+    read_value(key).map(Some)
+}
+
+pub fn before_describe(args: &DescribeArgs<'_>) -> Result<()> {
+    if args.info.is_empty() && !can_ask() {
+        bail!(nothing_to_change(args.key));
+    }
+    Ok(())
+}
+
+pub fn before_remove(args: &RmArgs<'_>) -> Result<()> {
+    if !args.force && !can_ask() {
+        bail!(REMOVING_NEEDS_FORCE);
+    }
+    Ok(())
+}
+
+const REMOVING_NEEDS_FORCE: &str = "Removing needs --force without a terminal";
+
+fn nothing_to_change(key: &Key) -> String {
+    format!("Nothing to change. Say what {key} is for with --description TEXT")
+}
+
+fn check_described(descriptions: &BTreeMap<Key, String>, keys: &BTreeSet<&Key>) -> Result<()> {
+    if let Some(key) = descriptions.keys().find(|key| !keys.contains(key)) {
+        bail!("--describe is given for {key}, which is not a key in the file");
+    }
+    Ok(())
+}
+
+/// Without a `vault` there is none yet. `create` makes one, once nothing else can go wrong.
 pub fn register(
     args: RegisterArgs<'_>,
     new: &EnvFile,
-    open: impl FnOnce() -> Result<Option<OpenVault>>,
+    vault: Option<OpenVault>,
     create: impl FnOnce() -> Result<OpenVault>,
 ) -> Result<()> {
     let RegisterArgs { project, env, .. } = args;
     let variables = new.variables()?;
     let keys: BTreeSet<&Key> = variables.iter().map(|v| &v.key).collect();
-    if let Some(key) = args.descriptions.keys().find(|key| !keys.contains(key)) {
-        bail!("--describe is given for {key}, which is not a key in the file");
-    }
-    let mut described = args.descriptions.iter();
-    if let Some((key, _)) = described.find(|(_, text)| text.trim().is_empty()) {
-        bail!("The description of {key} is empty. Say what it is for with --describe {key}=TEXT");
-    }
+    check_described(&args.descriptions, &keys)?;
 
-    let vault = open()?;
     let stored = match &vault {
         // What is stored doesn't matter then, unless it may be intact and only can't be read now.
         Some(vault) if args.force => match vault.check(project, env) {
@@ -200,30 +249,16 @@ pub fn register(
     Ok(())
 }
 
-/// Adds one key. `open` and `create` are as in [`register`].
+/// Adds one key. `vault` and `create` are as in [`register`], and `value` is from [`before_add`].
 pub fn add(
     args: AddArgs<'_>,
-    open: impl FnOnce() -> Result<Option<OpenVault>>,
+    value: Option<Zeroizing<String>>,
+    vault: Option<OpenVault>,
     create: impl FnOnce() -> Result<OpenVault>,
 ) -> Result<()> {
     let AddArgs {
         project, env, key, ..
     } = args;
-    let given = if can_ask() {
-        None
-    } else {
-        if args.info.description.is_some() {
-            check_description(key, &args.info, None)?;
-        } else if !args.force {
-            bail!(
-                "A new key needs --description TEXT, which says what it is for. If {key} is there \
-                 already, --force replaces its value"
-            );
-        }
-        Some(read_value(key)?)
-    };
-
-    let vault = open()?;
     let mut known = match &vault {
         Some(vault) => vault.keys(project, env)?.unwrap_or_default(),
         None => Keys::new(),
@@ -251,7 +286,7 @@ pub fn add(
         info.description = Some(ask_description(key, suggested)?);
     }
     check_description(key, &info, old)?;
-    let value = given.map_or_else(|| read_value(key), Ok)?;
+    let value = value.map_or_else(|| read_value(key), Ok)?;
     vault
         .map_or_else(create, Ok)?
         .put_key(project, env, key, &value, info, replace)?;
@@ -260,14 +295,10 @@ pub fn add(
     Ok(())
 }
 
-pub fn describe(args: DescribeArgs<'_>, open: impl FnOnce() -> Result<OpenVault>) -> Result<()> {
+pub fn describe(args: DescribeArgs<'_>, vault: &OpenVault) -> Result<()> {
     let DescribeArgs {
         project, env, key, ..
     } = args;
-    if args.info.is_empty() && !can_ask() {
-        bail!("Nothing to change. Say what {key} is for with --description TEXT");
-    }
-    let vault = &open()?;
     let mut known = vault.keys(project, env)?.context("Environment not found")?;
     let Some(old) = known.remove(key) else {
         if known.is_empty() {
@@ -278,9 +309,12 @@ pub fn describe(args: DescribeArgs<'_>, open: impl FnOnce() -> Result<OpenVault>
 
     let mut info = args.info;
     let old = old.as_ref();
-    if info.is_empty() {
+    if can_ask() && info.is_empty() {
         let suggested = old.map(|old| old.description.as_str()).unwrap_or_default();
         info.description = Some(ask_description(key, suggested)?);
+    }
+    if info.is_empty() {
+        bail!(nothing_to_change(key));
     }
     check_description(key, &info, old)?;
     vault.describe(project, env, key, info)?;
@@ -527,16 +561,15 @@ pub fn set_env(args: SetArgs<'_>, vault: &OpenVault) -> Result<()> {
     Ok(())
 }
 
-pub fn remove(args: RmArgs<'_>, open: impl FnOnce() -> Result<OpenVault>) -> Result<()> {
-    if !args.force && !can_ask() {
-        bail!("Removing needs --force without a terminal");
-    }
-    let vault = &open()?;
+pub fn remove(args: RmArgs<'_>, vault: &OpenVault) -> Result<()> {
     // With --force the content isn't needed, so a damaged entry can be removed too.
     let shown = if args.force {
         None
     } else {
         let stored = get_existing(vault, args.project, args.env)?;
+        if !can_ask() {
+            bail!(REMOVING_NEEDS_FORCE);
+        }
         let content = String::from_utf8_lossy(&stored.file.content);
         if !confirm(&format!(
             "Are you sure you want to remove this?:\n\n{}",
@@ -575,7 +608,8 @@ pub fn list(args: ListArgs<'_>, vault: Option<&OpenVault>) -> Result<()> {
     Ok(())
 }
 
-pub fn show(args: ShowArgs<'_>, open: impl FnOnce() -> Result<OpenVault>) -> Result<()> {
+/// Asks for the vault only if it may show something.
+pub fn show(args: ShowArgs<'_>, unlock: impl FnOnce() -> Result<OpenVault>) -> Result<()> {
     if !at_terminal() {
         bail!(
             "envbro show prints secrets, so it only works at a terminal. \
@@ -584,7 +618,7 @@ pub fn show(args: ShowArgs<'_>, open: impl FnOnce() -> Result<OpenVault>) -> Res
             args.env
         );
     }
-    let stored = get_existing(&open()?, args.project, args.env)?.file;
+    let stored = get_existing(&unlock()?, args.project, args.env)?.file;
     println!(
         "{}",
         escape_lines(&String::from_utf8_lossy(&stored.content))
