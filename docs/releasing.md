@@ -1,0 +1,33 @@
+# Releasing
+
+1. Set `version` in `Cargo.toml`, build once so that `Cargo.lock` follows, and commit both.
+2. Tag that commit `v<version>` and push the tag.
+
+[`release.yml`](../.github/workflows/release.yml) then builds every binary, tries `install.sh` on each platform with them, and creates the GitHub release. It stops before publishing if the tag doesn't match the version in `Cargo.toml`. A version with a hyphen, such as `v1.0.0-rc.1`, becomes a prerelease, which "latest" skips.
+
+Publishing to crates.io is separate: `cargo publish`.
+
+## Release files
+
+`install.sh` relies on these names, and any other updater can too. Installed copies of envbro and old copies of the script keep asking for them, so don't rename them.
+
+| Platform | File |
+| --- | --- |
+| Linux x86_64 | `envbro-x86_64-unknown-linux-musl` |
+| Linux arm64 | `envbro-aarch64-unknown-linux-musl` |
+| macOS x86_64 | `envbro-x86_64-apple-darwin` |
+| macOS arm64 | `envbro-aarch64-apple-darwin` |
+| All | `SHA256SUMS` |
+
+- Each binary is the bare executable, not an archive. It has to be made executable after downloading.
+- The Linux binaries are static, so a glibc system uses the `musl` file too. The name to ask for depends on the OS and architecture, not on the target envbro was compiled for: `cargo install` on Linux usually builds for `gnu`, which has no release file.
+- `SHA256SUMS` is `sha256sum` output, one `<64 lowercase hex digits>  <file>` line per binary, with two spaces. Match the whole file name, and treat a missing line as a failed check.
+
+## URLs
+
+No GitHub API call is needed. Both forms answer with redirects.
+
+- Latest: `https://github.com/nicolasLuduena/envbro/releases/latest/download/<file>`
+- One version: `https://github.com/nicolasLuduena/envbro/releases/download/v<version>/<file>`
+
+`https://github.com/nicolasLuduena/envbro/releases/latest` redirects to `.../releases/tag/v<version>`, which gives the latest version number.
