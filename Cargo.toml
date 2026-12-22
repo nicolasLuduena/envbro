@@ -43,7 +43,8 @@ predicates = "3.1.3"
 tempfile = "3.24.0"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix = { version = "1", features = ["pty"] }
+rustix = { version = "1", features = ["net", "pty"] }
+zbus = "5.19"
 
 # Argon2 is painfully slow without optimizations.
 [profile.dev.package."*"]

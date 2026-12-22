@@ -18,3 +18,9 @@
 - `tests/secrets_terminal.rs`
 - `tests/vault_v1.rs`
 - `tests/guide.rs`
+- `tests/support/desktop.rs`
+- `tests/desktop_simulation.rs`
+- `tests/fingerprint_approval.rs`
+- `tests/fingerprint_locking.rs`
+- `tests/fingerprint_setup.rs`
+- `tests/fingerprint_guide.rs`
