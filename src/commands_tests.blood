@@ -1,0 +1,151 @@
+namespace envbro;
+
+priv fn cli_test_kdf() -> KdfParams {
+    KdfParams {
+        memory_kib: 64,
+        iterations: 1,
+        parallelism: 1,
+    }
+}
+
+test "full cli workflow in memory" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Random.Fixed,
+        std.sys.Process.Test,
+    } {
+        std.sys.Env.Test.set("ENVBRO_VAULT", "/vault/vault.json")
+        std.sys.Env.Test.set("ENVBRO_PASSPHRASE", "my-passphrase")
+
+        // Add via --value
+        let rc = run_cli(
+            ["add", "github/triage", "GITHUB_TOKEN", "--value", "ghp_secret_1234", "--description", "triage github issues", "--account", "nico"],
+            cli_test_kdf(),
+        )
+        assert rc == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Stored GITHUB_TOKEN in github/triage")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Add via stdin
+        std.sys.Stdio.Capture.feed_text("sk_openai_9999\n")
+        let rc2 = run_cli(
+            ["add", "openai/dev", "OPENAI_API_KEY", "--description", "dev completions"],
+            cli_test_kdf(),
+        )
+        assert rc2 == 0
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Find never prints raw secret values
+        let rc3 = run_cli(["find", "github"], cli_test_kdf())
+        assert rc3 == 0
+        let find_out = std.sys.Stdio.Capture.stdout_text()?
+        assert find_out.contains("github/triage")
+        assert find_out.contains("GITHUB_TOKEN")
+        assert !find_out.contains("ghp_secret_1234")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Find --json returns structured metadata without values
+        let rc4 = run_cli(["find", "--json", "openai"], cli_test_kdf())
+        assert rc4 == 0
+        let json_out = std.sys.Stdio.Capture.stdout_text()?
+        assert json_out.contains("OPENAI_API_KEY")
+        assert !json_out.contains("sk_openai_9999")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Get returns raw value
+        let rc5 = run_cli(["get", "github/triage", "GITHUB_TOKEN"], cli_test_kdf())
+        assert rc5 == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "ghp_secret_1234\n"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Describe updates metadata
+        let rc6 = run_cli(["describe", "github/triage", "GITHUB_TOKEN", "--access", "read-only"], cli_test_kdf())
+        assert rc6 == 0
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let rc7 = run_cli(["find", "read-only"], cli_test_kdf())
+        assert rc7 == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("GITHUB_TOKEN")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Set writes .env file, register imports it under another name
+        let rc8 = run_cli(["set", "github/triage", "/work/.env"], cli_test_kdf())
+        assert rc8 == 0
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let rc9 = run_cli(["register", "github/copy", "/work/.env"], cli_test_kdf())
+        assert rc9 == 0
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let rc10 = run_cli(["show", "github/copy"], cli_test_kdf())
+        assert rc10 == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "GITHUB_TOKEN=ghp_secret_1234\n"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Rotate passphrase
+        let rc11 = run_cli(["passphrase", "--new", "better-pass"], cli_test_kdf())
+        assert rc11 == 0
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Old passphrase now fails
+        let rc12 = run_cli(["list"], cli_test_kdf())
+        assert rc12 == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Wrong passphrase")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // New passphrase succeeds
+        std.sys.Env.Test.set("ENVBRO_PASSPHRASE", "better-pass")
+        let rc13 = run_cli(["rm", "github/copy"], cli_test_kdf())
+        assert rc13 == 0
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let rc14 = run_cli(["list"], cli_test_kdf())
+        assert rc14 == 0
+        let list_out = std.sys.Stdio.Capture.stdout_text()?
+        assert list_out.contains("github/triage (1 key)")
+        assert list_out.contains("openai/dev (1 key)")
+        assert !list_out.contains("github/copy")
+    }
+}
+
+test "duplicate add requires --force" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Random.Fixed,
+        std.sys.Process.Test,
+    } {
+        std.sys.Env.Test.set("ENVBRO_VAULT", "/vault/vault.json")
+        std.sys.Env.Test.set("ENVBRO_PASSPHRASE", "pw")
+
+        assert run_cli(["add", "app/dev", "TOKEN", "--value", "v1"], cli_test_kdf()) == 0
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["add", "app/dev", "TOKEN", "--value", "v2"], cli_test_kdf()) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--force")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        assert run_cli(["add", "app/dev", "TOKEN", "--value", "v2", "--force"], cli_test_kdf()) == 0
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["get", "app/dev", "TOKEN"], cli_test_kdf()) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "v2\n"
+    }
+}
+
+test "missing passphrase errors cleanly" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Random.Fixed,
+        std.sys.Process.Test,
+    } {
+        std.sys.Env.Test.set("ENVBRO_VAULT", "/vault/vault.json")
+        assert run_cli(["list"], cli_test_kdf()) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("ENVBRO_PASSPHRASE is not set")
+    }
+}

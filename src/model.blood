@@ -1,0 +1,279 @@
+namespace envbro;
+
+@derive(std.Eq, std.Show)
+pub struct EnvbroError {
+    pub message: str,
+}
+
+pub fn err(message: str) -> EnvbroError {
+    EnvbroError { message: message.clone() }
+}
+
+@derive(std.Eq, std.Show)
+pub struct SecretRef {
+    pub project: str,
+    pub env: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct KeyEntry {
+    pub key: str,
+    pub value: str,
+    pub description: str = "",
+    pub account: str = "",
+    pub access: str = "",
+    pub location: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SecretGroup {
+    pub project: str,
+    pub env: str,
+    pub entries: Vec<KeyEntry>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct VaultData {
+    pub secrets: Vec<SecretGroup>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SearchMatch {
+    pub secret: str,
+    pub key: str,
+    pub description: str,
+    pub account: str,
+    pub access: str,
+    pub location: str,
+    pub score: u64,
+}
+
+pub fn VaultData.empty() -> VaultData {
+    VaultData { secrets: [] }
+}
+
+pub fn SecretRef.label(r: SecretRef) -> str {
+    "${r.project}/${r.env}"
+}
+
+pub fn is_valid_segment(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parse_secret_ref(raw: str) -> SecretRef fails { EnvbroError } {
+    let parts = raw.split("/")
+    if parts.len() != 2 {
+        fail err("Invalid secret name '$raw'. Use <project>/<environment>, e.g. github/triage")
+    }
+    let project = parts[0].clone()
+    let env = parts[1].clone()
+    if !is_valid_segment(project) || !is_valid_segment(env) {
+        fail err("Invalid secret name '$raw'. Use letters, digits, '-', '_' or '.' in <project>/<environment>")
+    }
+    SecretRef { project, env }
+}
+
+pub fn validate_key_name(key: str) fails { EnvbroError } {
+    if key.is_empty() {
+        fail err("Key name cannot be empty")
+    }
+    let first = key.byte(0)
+    if !std.text.is_ascii_alpha(first) && first != '_' {
+        fail err("Invalid key name '$key'. Must start with a letter or '_'")
+    }
+    for i in 1..key.len() {
+        let b = key.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' {
+            fail err("Invalid key name '$key'. Use only letters, digits, and '_'")
+        }
+    }
+}
+
+pub fn VaultData.find_group_index(v: VaultData, target: SecretRef) -> Option<u64> {
+    for i in 0..v.secrets.len() {
+        if v.secrets[i].project == target.project && v.secrets[i].env == target.env {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn VaultData.get_group(v: VaultData, target: SecretRef) -> SecretGroup fails { EnvbroError } {
+    let .Some(idx) = VaultData.find_group_index(v, target) else {
+        fail err("Secret '${SecretRef.label(target)}' not found")
+    }
+    v.secrets[idx].clone()
+}
+
+pub fn VaultData.get_entry(v: VaultData, target: SecretRef, key: str) -> KeyEntry fails { EnvbroError } {
+    let group = VaultData.get_group(v, target)?
+    for i in 0..group.entries.len() {
+        if group.entries[i].key == key {
+            return group.entries[i].clone()
+        }
+    }
+    fail err("Key '$key' not found in '${SecretRef.label(target)}'")
+}
+
+pub fn VaultData.upsert_entry(
+    mut v: VaultData,
+    target: SecretRef,
+    entry: KeyEntry,
+    force: bool,
+) fails { EnvbroError } {
+    validate_key_name(entry.key)?
+    let group_idx = VaultData.find_group_index(v, target)
+    if group_idx is .Some(gi) {
+        for ei in 0..v.secrets[gi].entries.len() {
+            if v.secrets[gi].entries[ei].key == entry.key {
+                if !force {
+                    fail err("Key '${entry.key}' already exists in '${SecretRef.label(target)}'. Pass --force to overwrite")
+                }
+                v.secrets[gi].entries[ei] = entry.clone()
+                return
+            }
+        }
+        v.secrets[gi].entries.push(entry.clone())
+        return
+    }
+    let entries: Vec<KeyEntry> = []
+    entries.push(entry.clone())
+    v.secrets.push(SecretGroup {
+        project: target.project.clone(),
+        env: target.env.clone(),
+        entries,
+    })
+}
+
+pub fn VaultData.describe_entry(
+    mut v: VaultData,
+    target: SecretRef,
+    key: str,
+    description: Option<str>,
+    account: Option<str>,
+    access: Option<str>,
+    location: Option<str>,
+) fails { EnvbroError } {
+    let .Some(gi) = VaultData.find_group_index(v, target) else {
+        fail err("Secret '${SecretRef.label(target)}' not found")
+    }
+    for ei in 0..v.secrets[gi].entries.len() {
+        if v.secrets[gi].entries[ei].key == key {
+            if description is .Some(d) { v.secrets[gi].entries[ei].description = d.clone() }
+            if account is .Some(a) { v.secrets[gi].entries[ei].account = a.clone() }
+            if access is .Some(a) { v.secrets[gi].entries[ei].access = a.clone() }
+            if location is .Some(l) { v.secrets[gi].entries[ei].location = l.clone() }
+            return
+        }
+    }
+    fail err("Key '$key' not found in '${SecretRef.label(target)}'")
+}
+
+pub fn VaultData.remove_key(mut v: VaultData, target: SecretRef, key: str) fails { EnvbroError } {
+    let .Some(gi) = VaultData.find_group_index(v, target) else {
+        fail err("Secret '${SecretRef.label(target)}' not found")
+    }
+    let kept: Vec<KeyEntry> = []
+    let found = false
+    for ei in 0..v.secrets[gi].entries.len() {
+        if v.secrets[gi].entries[ei].key == key {
+            found = true
+        } else {
+            kept.push(v.secrets[gi].entries[ei].clone())
+        }
+    }
+    if !found {
+        fail err("Key '$key' not found in '${SecretRef.label(target)}'")
+    }
+    if kept.is_empty() {
+        VaultData.remove_group(mut v, target)?
+    } else {
+        v.secrets[gi].entries = kept
+    }
+}
+
+pub fn VaultData.remove_group(mut v: VaultData, target: SecretRef) fails { EnvbroError } {
+    let kept: Vec<SecretGroup> = []
+    let found = false
+    for i in 0..v.secrets.len() {
+        if v.secrets[i].project == target.project && v.secrets[i].env == target.env {
+            found = true
+        } else {
+            kept.push(v.secrets[i].clone())
+        }
+    }
+    if !found {
+        fail err("Secret '${SecretRef.label(target)}' not found")
+    }
+    v.secrets = kept
+}
+
+pub fn VaultData.search(v: VaultData, words: Vec<str>) -> Vec<SearchMatch> {
+    let needles: Vec<str> = []
+    for i in 0..words.len() {
+        let w = std.text.ascii_lower_str(words[i].trim())
+        if !w.is_empty() {
+            needles.push(move w)
+        }
+    }
+
+    let matches: Vec<SearchMatch> = []
+    for gi in 0..v.secrets.len() {
+        let g = v.secrets[gi]
+        let secret_name = "${g.project}/${g.env}"
+        let secret_lc = std.text.ascii_lower_str(secret_name)
+        for ei in 0..g.entries.len() {
+            let e = g.entries[ei]
+            let hay = std.text.ascii_lower_str("$secret_lc ${e.key} ${e.description} ${e.account} ${e.access} ${e.location}")
+            let score: u64 = 0
+            if needles.is_empty() {
+                score = 1
+            } else {
+                for wi in 0..needles.len() {
+                    if hay.contains(needles[wi]) {
+                        score += 1
+                    }
+                }
+            }
+            if score > 0 {
+                matches.push(SearchMatch {
+                    secret: secret_name.clone(),
+                    key: e.key.clone(),
+                    description: e.description.clone(),
+                    account: e.account.clone(),
+                    access: e.access.clone(),
+                    location: e.location.clone(),
+                    score,
+                })
+            }
+        }
+    }
+
+    matches.sort_by { a, b =>
+        if a.score > b.score {
+            Ordering.Less
+        } else if a.score < b.score {
+            Ordering.Greater
+        } else if a.secret < b.secret {
+            Ordering.Less
+        } else if a.secret > b.secret {
+            Ordering.Greater
+        } else if a.key < b.key {
+            Ordering.Less
+        } else if a.key > b.key {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    matches
+}

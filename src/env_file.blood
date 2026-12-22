@@ -1,0 +1,130 @@
+namespace envbro;
+
+@derive(std.Eq, std.Show)
+pub struct EnvPair {
+    pub key: str,
+    pub value: str,
+}
+
+priv fn unescape_double_quoted(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '\\' && i + 1 < raw.len() {
+            let next = raw.byte(i + 1)
+            if next == 'n' {
+                out.push_byte('\n')
+                i += 2
+            } else if next == 'r' {
+                out.push_byte('\r')
+                i += 2
+            } else if next == 't' {
+                out.push_byte('\t')
+                i += 2
+            } else if next == '"' || next == '\\' {
+                out.push_byte(next)
+                i += 2
+            } else {
+                out.push_byte(b)
+                out.push_byte(next)
+                i += 2
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+priv fn strip_inline_comment(raw: str) -> str {
+    for i in 0..raw.len() {
+        if raw.byte(i) == '#' && (i == 0 || raw.byte(i - 1) == ' ' || raw.byte(i - 1) == '\t') {
+            return raw[0..i].trim()
+        }
+    }
+    raw.trim()
+}
+
+pub fn parse_env_file(text: str) -> Vec<EnvPair> fails { EnvbroError } {
+    let pairs: Vec<EnvPair> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let raw_line = lines[i]
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let line = if trimmed.starts_with("export ") {
+            trimmed[7..trimmed.len()].trim()
+        } else {
+            trimmed
+        }
+        let eq_idx = line.find("=") catch {
+            NotFound { .. } => fail err("Line ${i + 1}: missing '=' in '$trimmed'"),
+        }
+        let key = line[0..eq_idx].trim()
+        validate_key_name(key)?
+        let raw_val = line[eq_idx + 1..line.len()].trim()
+        let value = if raw_val.len() >= 2 && raw_val.starts_with("\"") && raw_val.ends_with("\"") {
+            unescape_double_quoted(raw_val[1..raw_val.len() - 1].clone())
+        } else if raw_val.len() >= 2 && raw_val.starts_with("'") && raw_val.ends_with("'") {
+            raw_val[1..raw_val.len() - 1].clone()
+        } else {
+            strip_inline_comment(raw_val)
+        }
+        pairs.push(EnvPair { key, value })
+    }
+    pairs
+}
+
+priv fn needs_quotes(val: str) -> bool {
+    if val.is_empty() {
+        return false
+    }
+    if val.byte(0) == ' ' || val.byte(val.len() - 1) == ' ' {
+        return true
+    }
+    for i in 0..val.len() {
+        let b = val.byte(i)
+        if b == '\n' || b == '\r' || b == '\t' || b == '"' || b == '\'' || b == '#' || b == '$' || b == '\\' || b == ' ' {
+            return true
+        }
+    }
+    false
+}
+
+pub fn format_env_value(val: str) -> str {
+    if !needs_quotes(val) {
+        return val.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(val.len() + 4)
+    out.push_byte('"')
+    for i in 0..val.len() {
+        let b = val.byte(i)
+        if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    out.to_str() catch { std.Malformed { .. } => val.clone() }
+}
+
+pub fn format_env_entries(entries: Vec<KeyEntry>) -> str {
+    let out = ""
+    for i in 0..entries.len() {
+        out.push("${entries[i].key}=${format_env_value(entries[i].value)}\n")
+    }
+    out
+}

@@ -1,0 +1,669 @@
+namespace envbro;
+
+pub const VERSION: str = "0.3.0"
+
+priv const GUIDE: str = """
+envbro — encrypted local secret vault for you and your agents (written in Blood)
+
+Passphrase:
+  Set ENVBRO_PASSPHRASE in your environment to open or create the vault.
+Vault path:
+  $$ENVBRO_VAULT (file or directory), else $$XDG_DATA_HOME/envbro/vault.json,
+  else ~/.local/share/envbro/vault.json.
+
+Secrets are grouped as <project>/<environment>, each holding KEY=value entries
+plus searchable metadata (description, account, access, where).
+
+Commands:
+  envbro find [words...] [--json]
+      Search stored keys by project, environment, key name, or metadata.
+      Never prints secret values. With no words, lists every stored key.
+
+  envbro list
+      List stored <project>/<environment> groups and key counts.
+
+  envbro add <project>/<env> <KEY> [options]
+      Store a key. Reads the value from --value <VAL> or stdin.
+      Options:
+        --value <VAL>          Secret value (reads stdin if omitted)
+        --description <TEXT>   What this key is for
+        --account <TEXT>       Account or owner
+        --access <TEXT>        Scope or permissions
+        --where <TEXT>         Service / URL / host
+        --force                Overwrite if the key already exists
+
+  envbro describe <project>/<env> <KEY> [metadata options]
+      Update metadata (--description, --account, --access, --where).
+
+  envbro register <project>/<env> [FILE] [--force]
+      Import a .env file (default: .env, or '-' for stdin).
+
+  envbro get <project>/<env> <KEY>
+      Print the raw value of one key to stdout.
+
+  envbro show <project>/<env>
+      Print all KEY=value pairs of a secret group to stdout.
+
+  envbro set <project>/<env> [FILE] [--force]
+      Write a secret group out as a .env file (default: .env).
+
+  envbro rm <project>/<env> [KEY]
+      Remove a single key, or the entire <project>/<env> group if KEY is omitted.
+
+  envbro run <project>/<env> -- <command> [args...]
+      Run a command with every key of <project>/<env> injected into its
+      environment (and ENVBRO_PASSPHRASE stripped). Any secret values printed
+      to stdout or stderr are masked as ***.
+
+  envbro passphrase [--new <PASSPHRASE>]
+      Re-encrypt the vault with a new passphrase (from --new or ENVBRO_NEW_PASSPHRASE).
+
+  envbro help
+      Show this guide.
+"""
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } fails { EnvbroError } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(s))?
+    } catch {
+        std.sys.IoError { .. } => fail err("Failed to write to stdout"),
+    }
+}
+
+priv fn write_stderr(s: str) needs { std.sys.Stdio } fails { EnvbroError } {
+    try {
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str(s))?
+    } catch {
+        std.sys.IoError { .. } => fail err("Failed to write to stderr"),
+    }
+}
+
+priv fn read_all_stdin() -> str needs { std.sys.Stdio } fails { EnvbroError } {
+    let buf = std.bytes.Bytes.new()
+    try {
+        while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    } catch {
+        std.sys.IoError { .. } => fail err("Failed to read from stdin"),
+    }
+    try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => fail err("Standard input is not valid UTF-8"),
+    }
+}
+
+priv fn trim_trailing_newline(s: str) -> str {
+    let end = s.len()
+    if end > 0 && s.byte(end - 1) == '\n' {
+        end -= 1
+        if end > 0 && s.byte(end - 1) == '\r' {
+            end -= 1
+        }
+    }
+    s[0..end].clone()
+}
+
+priv fn require_passphrase() -> str needs { std.sys.Env } fails { EnvbroError } {
+    let .Some(pass) = std.sys.Env.var("ENVBRO_PASSPHRASE") else {
+        fail err("ENVBRO_PASSPHRASE is not set. Export it in your environment to open the vault")
+    }
+    if pass.is_empty() {
+        fail err("ENVBRO_PASSPHRASE is empty")
+    }
+    pass
+}
+
+priv fn next_flag_value(args: Vec<str>, idx: u64, flag: str) -> str fails { EnvbroError } {
+    if idx + 1 >= args.len() {
+        fail err("Missing value for $flag")
+    }
+    args[idx + 1].clone()
+}
+
+priv fn cmd_list(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { EnvbroError } {
+    if args.len() > 1 {
+        fail err("Usage: envbro list")
+    }
+    let pass = require_passphrase()?
+    let path = resolve_vault_path()?
+    let vault = load_vault_or_empty(path, pass)?
+    if vault.secrets.is_empty() {
+        write_stdout("No secrets stored yet.\n")?
+        return
+    }
+    let lines: Vec<str> = []
+    for i in 0..vault.secrets.len() {
+        let g = vault.secrets[i]
+        let count = g.entries.len()
+        let unit = if count == 1 { "key" } else { "keys" }
+        lines.push("${g.project}/${g.env} ($count $unit)")
+    }
+    lines.sort()
+    for i in 0..lines.len() {
+        write_stdout("${lines[i]}\n")?
+    }
+}
+
+priv fn cmd_find(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { EnvbroError } {
+    let as_json = false
+    let words: Vec<str> = []
+    for i in 1..args.len() {
+        if args[i] == "--json" {
+            as_json = true
+        } else if args[i].starts_with("-") {
+            fail err("Unknown flag '${args[i]}'. Usage: envbro find [words...] [--json]")
+        } else {
+            words.push(args[i].clone())
+        }
+    }
+    let pass = require_passphrase()?
+    let path = resolve_vault_path()?
+    let vault = load_vault_or_empty(path, pass)?
+    let matches = VaultData.search(vault, words)
+
+    if as_json {
+        let encoded = std.json.encode(matches)
+        let pretty = std.json.format_pretty(encoded) catch { std.json.Bad { .. } => encoded }
+        write_stdout("$pretty\n")?
+        return
+    }
+
+    if matches.is_empty() {
+        write_stdout("No matching keys found.\n")?
+        return
+    }
+
+    for i in 0..matches.len() {
+        let m = matches[i]
+        write_stdout("${m.secret}  ${m.key}\n")?
+        if !m.description.is_empty() {
+            write_stdout("  for: ${m.description}\n")?
+        }
+        if !m.account.is_empty() {
+            write_stdout("  account: ${m.account}\n")?
+        }
+        if !m.access.is_empty() {
+            write_stdout("  access: ${m.access}\n")?
+        }
+        if !m.location.is_empty() {
+            write_stdout("  where: ${m.location}\n")?
+        }
+    }
+}
+
+priv fn cmd_add(
+    args: Vec<str>,
+    kdf: KdfParams,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { EnvbroError } {
+    if args.len() < 3 {
+        fail err("Usage: envbro add <project>/<env> <KEY> [--value VAL] [--description TEXT] [--account TEXT] [--access TEXT] [--where TEXT] [--force]")
+    }
+    let target = parse_secret_ref(args[1])?
+    let key = args[2].clone()
+    validate_key_name(key)?
+
+    let value_opt: Option<str> = .None
+    let description = ""
+    let account = ""
+    let access = ""
+    let location = ""
+    let force = false
+
+    let i: u64 = 3
+    while i < args.len() {
+        let a = args[i]
+        if a == "--value" || a == "-v" {
+            value_opt = .Some(next_flag_value(args, i, a)?)
+            i += 2
+        } else if a == "--description" || a == "-d" {
+            description = next_flag_value(args, i, a)?
+            i += 2
+        } else if a == "--account" {
+            account = next_flag_value(args, i, a)?
+            i += 2
+        } else if a == "--access" {
+            access = next_flag_value(args, i, a)?
+            i += 2
+        } else if a == "--where" {
+            location = next_flag_value(args, i, a)?
+            i += 2
+        } else if a == "--force" || a == "-f" {
+            force = true
+            i += 1
+        } else {
+            fail err("Unknown argument '$a' in `envbro add`")
+        }
+    }
+
+    let value = if value_opt is .Some(v) {
+        v
+    } else {
+        trim_trailing_newline(read_all_stdin()?)
+    }
+
+    let pass = require_passphrase()?
+    let path = resolve_vault_path()?
+    let vault = load_vault_or_empty(path, pass)?
+    VaultData.upsert_entry(
+        mut vault,
+        target,
+        KeyEntry {
+            key: key.clone(),
+            value,
+            description,
+            account,
+            access,
+            location,
+        },
+        force,
+    )?
+    save_vault(path, vault, pass, kdf)?
+    write_stdout("Stored $key in ${SecretRef.label(target)}\n")?
+}
+
+priv fn cmd_describe(
+    args: Vec<str>,
+    kdf: KdfParams,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { EnvbroError } {
+    if args.len() < 3 {
+        fail err("Usage: envbro describe <project>/<env> <KEY> [--description TEXT] [--account TEXT] [--access TEXT] [--where TEXT]")
+    }
+    let target = parse_secret_ref(args[1])?
+    let key = args[2].clone()
+
+    let description: Option<str> = .None
+    let account: Option<str> = .None
+    let access: Option<str> = .None
+    let location: Option<str> = .None
+
+    let i: u64 = 3
+    while i < args.len() {
+        let a = args[i]
+        if a == "--description" || a == "-d" {
+            description = .Some(next_flag_value(args, i, a)?)
+            i += 2
+        } else if a == "--account" {
+            account = .Some(next_flag_value(args, i, a)?)
+            i += 2
+        } else if a == "--access" {
+            access = .Some(next_flag_value(args, i, a)?)
+            i += 2
+        } else if a == "--where" {
+            location = .Some(next_flag_value(args, i, a)?)
+            i += 2
+        } else {
+            fail err("Unknown argument '$a' in `envbro describe`")
+        }
+    }
+
+    let pass = require_passphrase()?
+    let path = resolve_vault_path()?
+    let vault = load_vault(path, pass)?
+    VaultData.describe_entry(mut vault, target, key, description, account, access, location)?
+    save_vault(path, vault, pass, kdf)?
+    write_stdout("Updated metadata for $key in ${SecretRef.label(target)}\n")?
+}
+
+priv fn cmd_register(
+    args: Vec<str>,
+    kdf: KdfParams,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { EnvbroError } {
+    if args.len() < 2 {
+        fail err("Usage: envbro register <project>/<env> [FILE] [--force]")
+    }
+    let target = parse_secret_ref(args[1])?
+    let file_path = ".env"
+    let force = false
+    let saw_file = false
+
+    for i in 2..args.len() {
+        let a = args[i]
+        if a == "--force" || a == "-f" {
+            force = true
+        } else if a == "-" || !a.starts_with("-") {
+            if saw_file {
+                fail err("Unexpected argument '$a'. Usage: envbro register <project>/<env> [FILE] [--force]")
+            }
+            file_path = a.clone()
+            saw_file = true
+        } else {
+            fail err("Unknown flag '$a' in `envbro register`")
+        }
+    }
+
+    let content = if file_path == "-" {
+        read_all_stdin()?
+    } else {
+        try {
+            std.sys.Fs.read_text(file_path)?
+        } catch {
+            std.sys.IoError { .. } => fail err("Failed to read '$file_path'"),
+            std.Malformed { .. } => fail err("File '$file_path' is not valid UTF-8"),
+        }
+    }
+
+    let pairs = parse_env_file(content)?
+    if pairs.is_empty() {
+        fail err("No KEY=value entries found in '$file_path'")
+    }
+
+    let pass = require_passphrase()?
+    let path = resolve_vault_path()?
+    let vault = load_vault_or_empty(path, pass)?
+    for i in 0..pairs.len() {
+        VaultData.upsert_entry(
+            mut vault,
+            target,
+            KeyEntry {
+                key: pairs[i].key.clone(),
+                value: pairs[i].value.clone(),
+            },
+            force,
+        )?
+    }
+    save_vault(path, vault, pass, kdf)?
+    let count = pairs.len()
+    let unit = if count == 1 { "key" } else { "keys" }
+    write_stdout("Registered $count $unit in ${SecretRef.label(target)}\n")?
+}
+
+priv fn cmd_get(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { EnvbroError } {
+    if args.len() != 3 {
+        fail err("Usage: envbro get <project>/<env> <KEY>")
+    }
+    let target = parse_secret_ref(args[1])?
+    let key = args[2].clone()
+    let pass = require_passphrase()?
+    let path = resolve_vault_path()?
+    let vault = load_vault(path, pass)?
+    let entry = VaultData.get_entry(vault, target, key)?
+    write_stdout("${entry.value}\n")?
+}
+
+priv fn cmd_show(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { EnvbroError } {
+    if args.len() != 2 {
+        fail err("Usage: envbro show <project>/<env>")
+    }
+    let target = parse_secret_ref(args[1])?
+    let pass = require_passphrase()?
+    let path = resolve_vault_path()?
+    let vault = load_vault(path, pass)?
+    let group = VaultData.get_group(vault, target)?
+    write_stdout(format_env_entries(group.entries))?
+}
+
+priv fn cmd_set(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { EnvbroError } {
+    if args.len() < 2 {
+        fail err("Usage: envbro set <project>/<env> [FILE] [--force]")
+    }
+    let target = parse_secret_ref(args[1])?
+    let file_path = ".env"
+    let force = false
+    let saw_file = false
+
+    for i in 2..args.len() {
+        let a = args[i]
+        if a == "--force" || a == "-f" {
+            force = true
+        } else if !a.starts_with("-") {
+            if saw_file {
+                fail err("Unexpected argument '$a'. Usage: envbro set <project>/<env> [FILE] [--force]")
+            }
+            file_path = a.clone()
+            saw_file = true
+        } else {
+            fail err("Unknown flag '$a' in `envbro set`")
+        }
+    }
+
+    let exists = try {
+        std.sys.Fs.exists(file_path)?
+    } catch {
+        std.sys.IoError { .. } => fail err("Failed to check '$file_path'"),
+    }
+    if exists && !force {
+        fail err("File '$file_path' already exists. Pass --force to overwrite")
+    }
+
+    let pass = require_passphrase()?
+    let path = resolve_vault_path()?
+    let vault = load_vault(path, pass)?
+    let group = VaultData.get_group(vault, target)?
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(file_path)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                std.sys.IoError { .. } => fail err("Failed to create directory '$parent'"),
+            }
+        }
+    }
+    let formatted = format_env_entries(group.entries)
+    try {
+        std.sys.Fs.write(file_path, std.bytes.of_str(formatted))?
+    } catch {
+        std.sys.IoError { .. } => fail err("Failed to write '$file_path'"),
+    }
+    write_stdout("Wrote ${group.entries.len()} keys from ${SecretRef.label(target)} to $file_path\n")?
+}
+
+priv fn cmd_rm(
+    args: Vec<str>,
+    kdf: KdfParams,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { EnvbroError } {
+    if args.len() < 2 || args.len() > 3 {
+        fail err("Usage: envbro rm <project>/<env> [KEY]")
+    }
+    let target = parse_secret_ref(args[1])?
+    let pass = require_passphrase()?
+    let path = resolve_vault_path()?
+    let vault = load_vault(path, pass)?
+    if args.len() == 3 {
+        let key = args[2].clone()
+        VaultData.remove_key(mut vault, target, key)?
+        save_vault(path, vault, pass, kdf)?
+        write_stdout("Removed $key from ${SecretRef.label(target)}\n")?
+    } else {
+        VaultData.remove_group(mut vault, target)?
+        save_vault(path, vault, pass, kdf)?
+        write_stdout("Removed ${SecretRef.label(target)}\n")?
+    }
+}
+
+priv fn cmd_passphrase(
+    args: Vec<str>,
+    kdf: KdfParams,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random } fails { EnvbroError } {
+    let new_pass_opt: Option<str> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--new" {
+            new_pass_opt = .Some(next_flag_value(args, i, a)?)
+            i += 2
+        } else {
+            fail err("Unknown argument '$a'. Usage: envbro passphrase [--new <PASSPHRASE>]")
+        }
+    }
+    let new_pass = if new_pass_opt is .Some(p) {
+        p
+    } else if std.sys.Env.var("ENVBRO_NEW_PASSPHRASE") is .Some(p) {
+        p
+    } else {
+        fail err("Provide the new passphrase via --new <PASSPHRASE> or ENVBRO_NEW_PASSPHRASE")
+    }
+    if new_pass.is_empty() {
+        fail err("New passphrase cannot be empty")
+    }
+
+    let old_pass = require_passphrase()?
+    let path = resolve_vault_path()?
+    let vault = load_vault(path, old_pass)?
+    save_vault(path, vault, new_pass, kdf)?
+    write_stdout("Re-encrypted vault with the new passphrase.\n")?
+}
+
+priv fn build_child_env(entries: Vec<KeyEntry>) -> Vec<str> needs { std.sys.Env } {
+    let env_map: Map<str, str> = Map.new()
+    let existing = std.sys.Env.vars_bytes()
+    for i in 0..existing.len() {
+        let pair: Option<(str, str)> = try {
+            let k = existing[i].key.to_str()?
+            let v = existing[i].value.to_str()?
+            .Some((k, v))
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        if pair is .Some((k, v)) {
+            if !k.is_empty() && k != "ENVBRO_PASSPHRASE" && k != "ENVBRO_NEW_PASSPHRASE" {
+                env_map.insert(move k, move v)
+            }
+        }
+    }
+    for i in 0..entries.len() {
+        env_map.insert(entries[i].key.clone(), entries[i].value.clone())
+    }
+    let result: Vec<str> = []
+    env_map.for_each { k, v =>
+        result.push("$k=$v")
+    }
+    result
+}
+
+priv fn exit_to_code(status: std.sys.Exit) -> u8 {
+    match status {
+        std.sys.Exit.Code { code } => code,
+        std.sys.Exit.Signal { number } => {
+            if number <= 127 {
+                128 + number
+            } else {
+                255
+            }
+        }
+        std.sys.Exit.Unknown => 1,
+    }
+}
+
+priv fn cmd_run(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { EnvbroError } {
+    if args.len() < 3 {
+        fail err("Usage: envbro run <project>/<env> -- <command> [args...]")
+    }
+    let target = parse_secret_ref(args[1])?
+    let cmd_start: u64 = if args[2] == "--" { 3 } else { 2 }
+    if cmd_start >= args.len() {
+        fail err("No command provided. Usage: envbro run <project>/<env> -- <command> [args...]")
+    }
+
+    let pass = require_passphrase()?
+    let path = resolve_vault_path()?
+    let vault = load_vault(path, pass)?
+    let group = VaultData.get_group(vault, target)?
+
+    let program = args[cmd_start].clone()
+    let cmd_args: Vec<str> = []
+    for i in (cmd_start + 1)..args.len() {
+        cmd_args.push(args[i].clone())
+    }
+
+    let child_env = build_child_env(group.entries)
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: cmd_args,
+        cwd: "",
+        env: .Some(child_env),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+
+    let output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail err("Failed to run '$program'"),
+    }
+
+    let values: Vec<str> = []
+    for i in 0..group.entries.len() {
+        values.push(group.entries[i].value.clone())
+    }
+
+    let masked_out = mask_text(output.stdout, values)
+    let masked_err = mask_text(output.stderr, values)
+
+    if !masked_out.is_empty() {
+        write_stdout(masked_out)?
+    }
+    if !masked_err.is_empty() {
+        write_stderr(masked_err)?
+    }
+
+    exit_to_code(output.status)
+}
+
+pub fn run_cli(
+    args: Vec<str>,
+    kdf: KdfParams,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Process } {
+    let result = try {
+        if args.is_empty() {
+            write_stdout(GUIDE)?
+            0u8
+        } else {
+            let sub = args[0]
+            if sub == "help" || sub == "--help" || sub == "-h" {
+                write_stdout(GUIDE)?
+                0u8
+            } else if sub == "--version" || sub == "-V" || sub == "version" {
+                write_stdout("envbro $VERSION\n")?
+                0u8
+            } else if sub == "list" || sub == "ls" {
+                cmd_list(args)?
+                0u8
+            } else if sub == "find" {
+                cmd_find(args)?
+                0u8
+            } else if sub == "add" {
+                cmd_add(args, kdf)?
+                0u8
+            } else if sub == "describe" {
+                cmd_describe(args, kdf)?
+                0u8
+            } else if sub == "register" {
+                cmd_register(args, kdf)?
+                0u8
+            } else if sub == "get" {
+                cmd_get(args)?
+                0u8
+            } else if sub == "show" {
+                cmd_show(args)?
+                0u8
+            } else if sub == "set" {
+                cmd_set(args)?
+                0u8
+            } else if sub == "rm" || sub == "remove" {
+                cmd_rm(args, kdf)?
+                0u8
+            } else if sub == "passphrase" {
+                cmd_passphrase(args, kdf)?
+                0u8
+            } else if sub == "run" {
+                cmd_run(args)?
+            } else {
+                fail err("Unknown command '$sub'. Run `envbro help` for usage")
+            }
+        }
+    } catch {
+        EnvbroError { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            1u8
+        }
+    }
+    result
+}

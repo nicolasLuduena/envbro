@@ -1,0 +1,35 @@
+namespace envbro;
+
+test "parse env file with comments, export, and quotes" {
+    let raw = """
+# database config
+export DB_HOST=localhost
+DB_PORT = 5432 # inline comment
+API_KEY="hello\\nworld \\"quoted\\""
+RAW_KEY='literal\\nvalue'
+EMPTY=
+"""
+    let pairs = parse_env_file(raw)?
+    assert pairs.len() == 5
+    assert pairs[0] == EnvPair { key: "DB_HOST", value: "localhost" }
+    assert pairs[1] == EnvPair { key: "DB_PORT", value: "5432" }
+    assert pairs[2] == EnvPair { key: "API_KEY", value: "hello\nworld \"quoted\"" }
+    assert pairs[3] == EnvPair { key: "RAW_KEY", value: "literal\\nvalue" }
+    assert pairs[4] == EnvPair { key: "EMPTY", value: "" }
+}
+
+test "format and re-parse env entries round-trip" {
+    let entries: Vec<KeyEntry> = [
+        KeyEntry { key: "PLAIN", value: "abc123" },
+        KeyEntry { key: "SPACED", value: "hello world" },
+        KeyEntry { key: "MULTILINE", value: "line1\nline2" },
+        KeyEntry { key: "QUOTED", value: "a\"b\\c" },
+    ]
+    let formatted = format_env_entries(entries)
+    let reparsed = parse_env_file(formatted)?
+    assert reparsed.len() == 4
+    assert reparsed[0].value == "abc123"
+    assert reparsed[1].value == "hello world"
+    assert reparsed[2].value == "line1\nline2"
+    assert reparsed[3].value == "a\"b\\c"
+}

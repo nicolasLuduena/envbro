@@ -1,0 +1,5 @@
+Package {
+    name: "envbro"
+    version: "0.3.0"
+    entry: "envbro.main"
+}

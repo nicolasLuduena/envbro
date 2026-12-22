@@ -1,0 +1,180 @@
+namespace envbro;
+
+pub const VAULT_VERSION: u32 = 1
+priv const VAULT_AAD: str = "envbro-vault-v1"
+priv const SALT_LEN: u64 = 16
+priv const NONCE_LEN: u64 = 12
+priv const KEY_LEN: u64 = 32
+priv const MAX_MEMORY_KIB: u32 = 1048576
+priv const MAX_ITERATIONS: u32 = 64
+priv const MAX_PARALLELISM: u32 = 64
+
+@derive(Copy, std.Eq, std.Show)
+pub struct KdfParams {
+    pub memory_kib: u32,
+    pub iterations: u32,
+    pub parallelism: u32,
+}
+
+pub fn KdfParams.standard() -> KdfParams {
+    KdfParams {
+        memory_kib: 19456,
+        iterations: 2,
+        parallelism: 1,
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct VaultEnvelope {
+    pub version: u32,
+    pub memory_kib: u32,
+    pub iterations: u32,
+    pub parallelism: u32,
+    pub salt_hex: str,
+    pub nonce_hex: str,
+    pub ciphertext_hex: str,
+}
+
+priv fn derive_key(
+    passphrase: str,
+    salt: [u8],
+    params: KdfParams,
+) -> std.crypto.Secret<[u8; 32]> fails { EnvbroError } {
+    if params.memory_kib > MAX_MEMORY_KIB
+        || params.iterations > MAX_ITERATIONS
+        || params.parallelism > MAX_PARALLELISM
+    {
+        fail err("Vault KDF parameters exceed safety limits")
+    }
+    let raw: [u8; 32] = [0; 32]
+    let pass_bytes = std.bytes.of_str(passphrase)
+    try {
+        std.crypto.argon2id_into(
+            pass_bytes,
+            salt,
+            params.memory_kib,
+            params.iterations,
+            params.parallelism,
+            mut raw,
+        )?
+    } catch {
+        _ => fail err("Key derivation failed (invalid Argon2 parameters)"),
+    }
+    std.crypto.Secret.from_mut(mut raw)
+}
+
+pub fn seal_vault(
+    data: VaultData,
+    passphrase: str,
+    params: KdfParams,
+) -> VaultEnvelope needs { std.sys.Random } fails { EnvbroError } {
+    if passphrase.is_empty() {
+        fail err("Passphrase cannot be empty")
+    }
+    let salt = try {
+        std.sys.Random.bytes(SALT_LEN)?
+    } catch {
+        std.os.Errno { .. } => fail err("Failed to generate random salt"),
+    }
+    let nonce = try {
+        std.sys.Random.bytes(NONCE_LEN)?
+    } catch {
+        std.os.Errno { .. } => fail err("Failed to generate random nonce"),
+    }
+
+    let key = derive_key(passphrase, salt, params)?
+    let plain_json = std.json.encode(data)
+    let plain_bytes = std.bytes.of_str(plain_json)
+    let aad_bytes = std.bytes.of_str(VAULT_AAD)
+    let sealed = std.bytes.Bytes.new()
+
+    let seal_err: Option<str> = try {
+        let key_slice = std.crypto.Secret.expose_bytes(key)
+        std.crypto.aes_gcm_seal(key_slice, nonce, aad_bytes, plain_bytes, mut sealed)?
+        .None
+    } catch {
+        std.crypto.AeadError.InvalidKeyLength => .Some("Encryption failed: invalid key length"),
+        std.crypto.AeadError.InvalidNonceLength => .Some("Encryption failed: invalid nonce length"),
+        std.crypto.AeadError.InputTooLong => .Some("Encryption failed: vault payload too large"),
+        std.crypto.AeadError.BadTag => .Some("Encryption failed"),
+    }
+    std.crypto.Secret.wipe(move key)
+
+    if seal_err is .Some(msg) {
+        fail err(msg)
+    }
+
+    VaultEnvelope {
+        version: VAULT_VERSION,
+        memory_kib: params.memory_kib,
+        iterations: params.iterations,
+        parallelism: params.parallelism,
+        salt_hex: std.enc.hex_str(salt),
+        nonce_hex: std.enc.hex_str(nonce),
+        ciphertext_hex: std.enc.hex_str(sealed),
+    }
+}
+
+pub fn open_vault(
+    envelope: VaultEnvelope,
+    passphrase: str,
+) -> VaultData fails { EnvbroError } {
+    if envelope.version != VAULT_VERSION {
+        fail err("Unsupported vault version ${envelope.version} (expected $VAULT_VERSION)")
+    }
+    let salt = try {
+        std.enc.hex_decode_vec(envelope.salt_hex)?
+    } catch {
+        std.Malformed { .. } => fail err("Vault file is corrupted (invalid salt hex)"),
+    }
+    let nonce = try {
+        std.enc.hex_decode_vec(envelope.nonce_hex)?
+    } catch {
+        std.Malformed { .. } => fail err("Vault file is corrupted (invalid nonce hex)"),
+    }
+    let ciphertext = try {
+        std.enc.hex_decode_vec(envelope.ciphertext_hex)?
+    } catch {
+        std.Malformed { .. } => fail err("Vault file is corrupted (invalid ciphertext hex)"),
+    }
+    if salt.len() != SALT_LEN || nonce.len() != NONCE_LEN {
+        fail err("Vault file is corrupted (unexpected salt or nonce length)")
+    }
+
+    let params = KdfParams {
+        memory_kib: envelope.memory_kib,
+        iterations: envelope.iterations,
+        parallelism: envelope.parallelism,
+    }
+    let key = derive_key(passphrase, salt, params)?
+    let aad_bytes = std.bytes.of_str(VAULT_AAD)
+    let plain = std.bytes.Bytes.new()
+
+    let open_err: Option<str> = try {
+        let key_slice = std.crypto.Secret.expose_bytes(key)
+        std.crypto.aes_gcm_open(key_slice, nonce, aad_bytes, ciphertext, mut plain)?
+        .None
+    } catch {
+        std.crypto.AeadError.BadTag => .Some("Wrong passphrase or tampered vault"),
+        std.crypto.AeadError.InvalidKeyLength => .Some("Decryption failed: invalid key length"),
+        std.crypto.AeadError.InvalidNonceLength => .Some("Decryption failed: invalid nonce length"),
+        std.crypto.AeadError.InputTooLong => .Some("Decryption failed: ciphertext too large"),
+    }
+    std.crypto.Secret.wipe(move key)
+
+    if open_err is .Some(msg) {
+        fail err(msg)
+    }
+
+    let plain_text = try {
+        plain.to_str()?
+    } catch {
+        std.Malformed { .. } => fail err("Vault contents are not valid UTF-8"),
+    }
+
+    try {
+        std.json.decode<VaultData>(plain_text)?
+    } catch {
+        std.json.Bad { .. } => fail err("Vault contents are not valid JSON"),
+    }
+}

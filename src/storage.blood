@@ -1,0 +1,98 @@
+namespace envbro;
+
+pub fn resolve_vault_path() -> str needs { std.sys.Env } fails { EnvbroError } {
+    if std.sys.Env.var("ENVBRO_VAULT") is .Some(custom) {
+        let trimmed = custom.trim()
+        if !trimmed.is_empty() {
+            if trimmed.ends_with(".json") {
+                return trimmed
+            }
+            return std.path.join(trimmed, "vault.json")
+        }
+    }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+        let trimmed = xdg.trim()
+        if !trimmed.is_empty() {
+            return std.path.join(std.path.join(trimmed, "envbro"), "vault.json")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let trimmed = home.trim()
+        if !trimmed.is_empty() {
+            let base = std.path.join(std.path.join(trimmed, ".local"), "share")
+            return std.path.join(std.path.join(base, "envbro"), "vault.json")
+        }
+    }
+    fail err("Cannot determine vault path: set ENVBRO_VAULT, XDG_DATA_HOME, or HOME")
+}
+
+pub fn vault_exists(path: str) -> bool needs { std.sys.Fs } fails { EnvbroError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => fail err("Failed to check vault at '$path'"),
+    }
+}
+
+pub fn load_vault(path: str, passphrase: str) -> VaultData needs { std.sys.Fs } fails { EnvbroError } {
+    if !vault_exists(path)? {
+        fail err("No vault found at '$path'. Add a secret first with `envbro add`")
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail err("Failed to read vault at '$path'"),
+        std.Malformed { .. } => fail err("Vault file at '$path' is not valid UTF-8"),
+    }
+    let envelope = try {
+        std.json.decode<VaultEnvelope>(text)?
+    } catch {
+        std.json.Bad { .. } => fail err("Vault file at '$path' is corrupted (invalid JSON)"),
+    }
+    open_vault(envelope, passphrase)?
+}
+
+pub fn load_vault_or_empty(
+    path: str,
+    passphrase: str,
+) -> VaultData needs { std.sys.Fs } fails { EnvbroError } {
+    if !vault_exists(path)? {
+        return VaultData.empty()
+    }
+    load_vault(path, passphrase)?
+}
+
+pub fn save_vault(
+    path: str,
+    data: VaultData,
+    passphrase: str,
+    params: KdfParams,
+) needs { std.sys.Fs, std.sys.Random } fails { EnvbroError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                std.sys.IoError { .. } => fail err("Failed to create vault directory '$parent'"),
+            }
+        }
+    }
+
+    let envelope = seal_vault(data, passphrase, params)?
+    let encoded = std.json.encode(envelope)
+    let pretty = std.json.format_pretty(encoded) catch { std.json.Bad { .. } => encoded }
+    let bytes = std.bytes.of_str("$pretty\n")
+
+    let tmp_path = "$path.tmp"
+    try {
+        std.sys.Fs.write(tmp_path, bytes)?
+        std.sys.Fs.rename(tmp_path, path)?
+    } catch {
+        std.sys.IoError { .. } => fail err("Failed to write vault at '$path'"),
+    }
+}

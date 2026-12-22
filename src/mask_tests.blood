@@ -1,0 +1,15 @@
+namespace envbro;
+
+test "mask replaces secrets and ignores short values" {
+    let values: Vec<str> = ["sk_live_987654", "ok", "sk_live_987654_extra"]
+    let text = "using sk_live_987654_extra and sk_live_987654 is ok"
+    let masked = mask_text(text, values)
+    assert masked == "using *** and *** is ok"
+}
+
+test "mask replaces lines inside multiline secret" {
+    let values: Vec<str> = ["-----BEGIN KEY-----\nSECRET_BODY_LINE\n-----END KEY-----"]
+    let text = "leaked: SECRET_BODY_LINE here"
+    let masked = mask_text(text, values)
+    assert masked == "leaked: *** here"
+}

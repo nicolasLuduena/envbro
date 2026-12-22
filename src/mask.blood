@@ -1,0 +1,60 @@
+namespace envbro;
+
+priv const MIN_MASK_LEN: u64 = 4
+priv const MASK_TOKEN: str = "***"
+
+pub fn collect_mask_patterns(values: Vec<str>) -> Vec<str> {
+    let raw: Vec<str> = []
+    for i in 0..values.len() {
+        let v = values[i]
+        let trimmed = v.trim()
+        if trimmed.len() >= MIN_MASK_LEN {
+            raw.push(v.clone())
+            if trimmed != v {
+                raw.push(trimmed)
+            }
+            let lines = v.lines()
+            for li in 0..lines.len() {
+                let line = lines[li].trim()
+                if line.len() >= MIN_MASK_LEN {
+                    raw.push(line)
+                }
+            }
+        }
+    }
+
+    // Sort longest first so longer secrets are masked before shorter substrings.
+    raw.sort_by { a, b =>
+        if a.len() > b.len() {
+            Ordering.Less
+        } else if a.len() < b.len() {
+            Ordering.Greater
+        } else if a < b {
+            Ordering.Less
+        } else if a > b {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+
+    let unique: Vec<str> = []
+    for i in 0..raw.len() {
+        if i == 0 || raw[i] != raw[i - 1] {
+            unique.push(raw[i].clone())
+        }
+    }
+    unique
+}
+
+pub fn mask_text(text: str, values: Vec<str>) -> str {
+    if text.is_empty() || values.is_empty() {
+        return text.clone()
+    }
+    let patterns = collect_mask_patterns(values)
+    let out = text.clone()
+    for i in 0..patterns.len() {
+        out = out.replace(patterns[i], MASK_TOKEN)
+    }
+    out
+}

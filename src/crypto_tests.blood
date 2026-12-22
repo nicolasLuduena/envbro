@@ -1,0 +1,76 @@
+namespace envbro;
+
+priv fn fast_kdf() -> KdfParams {
+    KdfParams {
+        memory_kib: 64,
+        iterations: 1,
+        parallelism: 1,
+    }
+}
+
+test "seal and open vault round-trip" {
+    provide { std.sys.Random.Fixed } {
+        let data = VaultData.empty()
+        let target = parse_secret_ref("github/triage")?
+        VaultData.upsert_entry(
+            mut data,
+            target,
+            KeyEntry {
+                key: "GITHUB_TOKEN",
+                value: "ghp_super_secret_1234",
+                description: "triage issues",
+                account: "nicolas",
+            },
+            false,
+        )?
+
+        let env = seal_vault(data, "correct-horse-battery", fast_kdf())?
+        assert env.version == VAULT_VERSION
+        assert !env.ciphertext_hex.contains("ghp_super_secret_1234")
+
+        let opened = open_vault(env, "correct-horse-battery")?
+        assert opened == data
+    }
+}
+
+test "wrong passphrase fails to open vault" {
+    provide { std.sys.Random.Fixed } {
+        let data = VaultData.empty()
+        let env = seal_vault(data, "right-pass", fast_kdf())?
+        let ok = try {
+            let _ = open_vault(env, "wrong-pass")?
+            true
+        } catch {
+            EnvbroError { .. } => false,
+        }
+        assert !ok
+    }
+}
+
+test "tampered ciphertext fails authentication" {
+    provide { std.sys.Random.Fixed } {
+        let data = VaultData.empty()
+        let env = seal_vault(data, "secret-pass", fast_kdf())?
+        let flipped = if env.ciphertext_hex.starts_with("0") {
+            "1${env.ciphertext_hex[1..env.ciphertext_hex.len()]}"
+        } else {
+            "0${env.ciphertext_hex[1..env.ciphertext_hex.len()]}"
+        }
+        let bad = VaultEnvelope {
+            version: env.version,
+            memory_kib: env.memory_kib,
+            iterations: env.iterations,
+            parallelism: env.parallelism,
+            salt_hex: env.salt_hex,
+            nonce_hex: env.nonce_hex,
+            ciphertext_hex: flipped,
+        }
+        let ok = try {
+            let _ = open_vault(bad, "secret-pass")?
+            true
+        } catch {
+            EnvbroError { .. } => false,
+        }
+        assert !ok
+    }
+}
