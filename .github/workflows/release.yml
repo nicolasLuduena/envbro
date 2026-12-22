@@ -1,0 +1,167 @@
+# Builds envbro for every supported platform and publishes a GitHub release when a version tag is
+# pushed. Pull requests that touch the release build or the installer run everything except the
+# last job. File names are a public contract, see docs/releasing.md.
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - install.sh
+      - src/**
+      - tests/install*.rs
+      - tests/update*.rs
+      - Cargo.toml
+      - Cargo.lock
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          # Linux binaries are static, so they run on glibc and musl distributions alike.
+          - { target: x86_64-unknown-linux-musl, runner: ubuntu-24.04, cc: musl-gcc }
+          - { target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm, cc: musl-gcc }
+          - { target: x86_64-apple-darwin, runner: macos-26-intel, cc: cc }
+          - { target: aarch64-apple-darwin, runner: macos-26, cc: cc }
+    env:
+      CC: ${{ matrix.cc }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the musl toolchain
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "$TARGET"
+      - name: Build
+        run: |
+          cargo build --release --locked --target "$TARGET"
+          mkdir dist
+          cp "target/$TARGET/release/envbro" "dist/envbro-$TARGET"
+      - name: Check that the binary is static
+        if: runner.os == 'Linux'
+        run: |
+          file "dist/envbro-$TARGET"
+          if readelf --program-headers "dist/envbro-$TARGET" | grep INTERP; then exit 1; fi
+      - name: Check that the tag matches the version in Cargo.toml
+        if: github.event_name == 'push'
+        run: |
+          version=$("dist/envbro-$TARGET" --version)
+          if [ "$version" != "envbro ${GITHUB_REF_NAME#v}" ]; then
+            echo "::error::$GITHUB_REF_NAME was tagged on a commit that builds $version"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: envbro-${{ matrix.target }}
+          path: dist/envbro-${{ matrix.target }}
+          if-no-files-found: error
+
+  test:
+    name: Test installing and updating on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, macos-26]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - run: cargo test --locked --test install --test install_local --test update --test update_local
+
+  checksums:
+    name: Checksums
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: envbro-*
+          path: dist
+          merge-multiple: true
+      - run: sha256sum envbro-* | tee SHA256SUMS
+        working-directory: dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist
+          if-no-files-found: error
+
+  install:
+    name: Install on ${{ matrix.runner }}
+    needs: checksums
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-26-intel, macos-26]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: releases/latest/download
+      - name: Install the files about to be released and use envbro
+        env:
+          ENVBRO_RELEASES_URL: http://127.0.0.1:8000/releases
+          ENVBRO_INSTALL_DIR: ${{ runner.temp }}/bin
+          ENVBRO_ROOT: ${{ runner.temp }}/vault
+          ENVBRO_PASSPHRASE: smoke test
+        run: |
+          python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 &
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 \
+            -o /dev/null "$ENVBRO_RELEASES_URL/latest/download/SHA256SUMS"
+          cat install.sh | sh
+          echo 'SECRET=42' > smoke.env
+          "$ENVBRO_INSTALL_DIR/envbro" register smoke test --path=smoke.env --describe SECRET='smoke test'
+          "$ENVBRO_INSTALL_DIR/envbro" run smoke/test -- sh -c 'test "$SECRET" = 42'
+
+  publish:
+    name: Publish
+    if: github.event_name == 'push'
+    needs: [install, test]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # The tag may have been moved to another commit while this one was building.
+          # The full ref also resolves annotated and signed tags to their commit.
+          tagged=$(gh api "repos/$GH_REPO/commits/$GITHUB_REF" --jq .sha)
+          if [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "::error::$GITHUB_REF_NAME now points to $tagged, these binaries are from $GITHUB_SHA"
+            exit 1
+          fi
+          # A version such as v1.0.0-rc.1 must not become the latest release.
+          case "$GITHUB_REF_NAME" in
+            *-*) prerelease=true ;;
+            *) prerelease=false ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --verify-tag --generate-notes --prerelease="$prerelease"

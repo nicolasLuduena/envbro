@@ -1,3 +1,5 @@
+mod update;
+
 use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use envbro::access::{OpenVault, Purpose};
@@ -186,6 +188,8 @@ enum Commands {
         #[arg(long, conflicts_with = "command")]
         skill: bool,
     },
+    /// Updates envbro to the latest release
+    Update,
 }
 
 fn parse_description_of_key(text: &str) -> Result<(Key, String)> {
@@ -221,6 +225,11 @@ fn main() -> Result<ExitCode> {
         }
     };
 
+    // Needs neither the vault nor the passphrase.
+    if let Commands::Update = cli.command {
+        return update::run().map(|()| ExitCode::SUCCESS);
+    }
+
     // Before anything looks at the vault, which may not exist or be damaged.
     if let Commands::Help { command, skill } = cli.command {
         if let Some(command) = command {
@@ -244,7 +253,7 @@ fn main() -> Result<ExitCode> {
         }
         _ => {}
     }
-    // Before there is a passphrase in memory.
+    // Before anybody types a passphrase.
     #[cfg(unix)]
     core_dumps::turn_off()?;
 
@@ -384,7 +393,11 @@ fn main() -> Result<ExitCode> {
         Commands::Passphrase { new_key: true } => passphrase::change_with_new_key(&vault),
         Commands::Recover => passphrase::recover(&vault),
         Commands::RecoveryKey => passphrase::new_recovery_key(&vault),
-        Commands::Help { .. } | Commands::Setup { .. } | Commands::Lock | Commands::Keeper => {
+        Commands::Update
+        | Commands::Help { .. }
+        | Commands::Setup { .. }
+        | Commands::Lock
+        | Commands::Keeper => {
             unreachable!("handled above")
         }
     }?;

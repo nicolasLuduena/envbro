@@ -1,3 +1,5 @@
+# Verification
+
 ## Protected paths
 
 - `tests/support/mod.rs`
@@ -31,3 +33,5 @@
 - `tests/new_vault_key.rs`
 - `tests/passphrase_secrecy.rs`
 - `tests/fingerprint_passphrase.rs`
+- `tests/install.rs`
+- `tests/update.rs`

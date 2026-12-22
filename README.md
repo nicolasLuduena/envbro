@@ -17,11 +17,24 @@ Tired of juggling multiple environment files? EnvBro is here to help! This CLI (
 * **Rm**: Remove an environment from a project with `envbro rm`.
 * **List**: List all environments available for a project or globally using `envbro list`.
 * **Show**: View the contents of a stored environment file.
+* **Update**: Move to the latest release with `envbro update`.
 
 **Installation**
 ---------------
 
-To get started, you can install `envbro` using Cargo:
+On Linux and macOS (x86_64 and arm64):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/nicolasLuduena/envbro/main/install.sh | sh
+```
+
+This downloads the latest [release](https://github.com/nicolasLuduena/envbro/releases), verifies its checksum and installs `envbro` into `~/.local/bin`, without `sudo`. To pick a version or a directory, set these for `sh`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/nicolasLuduena/envbro/main/install.sh | ENVBRO_VERSION=<version> ENVBRO_INSTALL_DIR=~/bin sh
+```
+
+On any other platform, or to build it yourself, use Cargo:
 
 ```bash
 cargo install envbro
@@ -233,6 +246,20 @@ This only works at a terminal, so that scripts and agents don't print secrets by
 
 Project and environment names have 1 to 64 characters: ASCII letters, digits, `.`, `_` and `-`. They can't start with `.` or `-`. envbro rejects any other name. Keys have ASCII letters, digits, `_`, `.` and `-`, and start with a letter or `_`.
 
+### Update
+
+Install the latest release over the `envbro` you are running:
+
+```bash
+envbro update
+```
+
+It verifies the checksum before replacing anything, so a failed update leaves the current version in place. envbro never looks for updates on its own. Downloads use `curl` with your usual proxy and certificate settings, including those in `~/.curlrc`.
+
+If the vault is unlocked, the background process stays the old version until you run `envbro lock` or `envbro unlock`.
+
+If you installed envbro with Cargo, this only prints the command to use instead: `cargo install envbro --root <directory>`, with the directory it was installed into. That command installs the version on crates.io, even if you had built envbro from a Git repository or a local copy.
+
 ### Passphrase
 
 One passphrase opens the whole vault: the one you give when you register the first environment or add the first key. envbro rejects any other, so a typo can't add an environment that your usual passphrase won't open.
@@ -256,6 +283,8 @@ It can't do anything about what is already out there:
 * If somebody may have opened the vault or a copy, the secrets in it have leaked. Replace them where they were issued.
 
 If one of these commands is interrupted, the vault opens either as before or completely as after the change. If you can't tell which, try the new passphrase first and then the old one. A copy of all environments that an interrupted `--new-key` leaves behind is removed by the next change of the vault.
+
+This needs a file system that can sync folders, as nearly all local ones can. On any other, copy the vault before `--new-key`: a power loss right after it could lose the environments.
 
 If the vault was unlocked with `envbro unlock`, a new passphrase locks it.
 

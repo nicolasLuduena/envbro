@@ -211,7 +211,9 @@ fn a_question_that_is_ended_gives_the_cursor_back() {
             interrupt(&mut terminal)
         } else {
             // Once it waits for a key.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while settings(&terminal) == terminal.before {
+                assert!(std::time::Instant::now() < deadline, "no question");
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
             let pid = terminal.child.id() as i32;
