@@ -62,10 +62,15 @@ impl Sandbox {
 
     /// Installs into `bin`, with `path` in front of the system's PATH.
     fn install(&self, releases_url: &str, path: &[PathBuf]) -> Assert {
+        self.install_from(self.root.path(), releases_url, path)
+    }
+
+    fn install_from(&self, cwd: &Path, releases_url: &str, path: &[PathBuf]) -> Assert {
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh");
         let system = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(PathBuf::from);
         let path = std::env::join_paths(path.iter().chain(&system)).unwrap();
         Command::new("/bin/sh")
+            .current_dir(cwd)
             .env_clear()
             .env("PATH", path)
             .env("HOME", self.root.path())
@@ -131,7 +136,7 @@ fn does_not_mistake_the_new_envbro_for_another_one() {
         .stdout(predicate::str::contains(link.to_str().unwrap()).not());
 }
 
-/// So can the binary itself, and an empty PATH entry stands for the current directory.
+/// So can the binary itself.
 #[test]
 fn does_not_mistake_a_link_to_the_new_envbro_for_another_one() {
     let sandbox = Sandbox::releasing(WORKING, WORKING_SHA256);
@@ -139,9 +144,21 @@ fn does_not_mistake_a_link_to_the_new_envbro_for_another_one() {
     let link = links.join("envbro");
     std::os::unix::fs::symlink(bin.join("envbro"), &link).unwrap();
     sandbox
-        .install(&sandbox.url(), &[PathBuf::new(), links, bin])
+        .install(&sandbox.url(), &[links, bin])
         .success()
-        .stdout(predicate::str::contains(link.to_str().unwrap()).not())
+        .stdout(predicate::str::contains(link.to_str().unwrap()).not());
+}
+
+/// An empty PATH entry stands for the current directory, here the one installed into. Some shells
+/// then find `envbro` without any directory in front, dash and busybox among them.
+#[test]
+fn finds_the_new_envbro_through_an_empty_path_entry() {
+    let sandbox = Sandbox::releasing(WORKING, WORKING_SHA256);
+    let bin = sandbox.dir("bin");
+    sandbox
+        .install_from(&bin, &sandbox.url(), &[PathBuf::new(), bin.clone()])
+        .success()
+        .stdout(predicate::str::contains("still runs").not())
         .stderr("");
 }
 
