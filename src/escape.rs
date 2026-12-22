@@ -2,6 +2,7 @@
 //! have written goes through here before it is printed.
 
 use std::io::Write;
+use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
 /// Prints a line on stderr. Not a log message, which `RUST_LOG` could hide. If nobody reads stderr
 /// any more, that is no reason to stop, as `eprintln!` would.
@@ -27,18 +28,23 @@ pub fn unescape(text: &str, original: &str) -> String {
     text
 }
 
-/// `None` if the character can be printed as it is.
+/// `None` if the character can be printed as it is. `escape_debug` isn't the one to ask: whether it
+/// escapes combining marks such as accents depends on the version of Rust.
 pub fn escaped(c: char) -> Option<String> {
-    if matches!(c, '\\' | '\'' | '"') {
-        return None;
+    match c {
+        ' '..='~' => None,
+        '\0' => Some(r"\0".to_owned()),
+        '\t' | '\n' | '\r' => Some(c.escape_default().to_string()),
+        _ if is_invisible(c) || is_unprintable(c) => Some(c.escape_unicode().to_string()),
+        _ => None,
     }
-    if is_invisible(c) {
-        return Some(c.escape_unicode().to_string());
-    }
-    // At the start of a text, this would escape combining marks as well.
-    let text = format!("a{c}");
-    let escaped = text.escape_debug().to_string();
-    (escaped != text).then(|| escaped[1..].to_owned())
+}
+
+/// Control and formatting characters, those that no standard gives a meaning, and spaces that look
+/// like the usual one.
+fn is_unprintable(c: char) -> bool {
+    use GeneralCategoryGroup::{Other, Separator};
+    matches!(c.general_category_group(), Other | Separator)
 }
 
 /// What Unicode calls `Default_Ignorable_Code_Point`: terminals show nothing for these, so a text
@@ -105,6 +111,20 @@ mod tests {
         assert_eq!(
             escape_lines("A=1\r\n\tB=\x1b[2J\r\x07\n\nC"),
             "A=1\r\n\tB=\\u{1b}[2J\\r\\u{7}\n\nC"
+        );
+    }
+
+    /// The accents of names in many languages, also where they come first.
+    #[test]
+    fn combining_marks_stay_as_they_are() {
+        for text in ["\u{301}e", "Vie\u{323}\u{302}t", "हिन्दी", "ภาษาไทย"]
+        {
+            assert_eq!(escape(text), text);
+            assert_eq!(escape_json(text), text);
+        }
+        assert_eq!(
+            escape("\0\u{a0}\u{2028}\u{e000}\u{378}"),
+            r"\0\u{a0}\u{2028}\u{e000}\u{378}"
         );
     }
 

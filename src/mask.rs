@@ -368,6 +368,14 @@ mod tests {
         }
     }
 
+    /// A UTF-8 locale prints an accent as it is, whatever it belongs to.
+    #[test]
+    fn quoted_values_with_combining_marks_are_hidden() {
+        let mut masker = masker(&["e\u{301}\tx\u{2028}y"]);
+        let printed = "'e\u{301}'$'\\t''x'$'\\342\\200\\250''y'";
+        assert_eq!(masker.push(printed.as_bytes()), b"'***'");
+    }
+
     #[test]
     fn output_is_held_back_only_while_it_may_be_a_value() {
         let mut masker = masker(&["hunter2"]);
