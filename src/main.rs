@@ -4,7 +4,6 @@ use envbro::commands;
 use envbro::vault::{UnlockedVault, Vault};
 use secrecy::SecretString;
 use std::path::PathBuf;
-use tracing::warn;
 
 #[derive(Parser)]
 #[command(name = "envbro")]
@@ -82,7 +81,8 @@ fn main() -> Result<()> {
         if !vault.exists()? && !matches!(cli.command, Commands::Register { .. }) {
             bail!(notice);
         }
-        warn!("{notice}");
+        // Not a log message, which RUST_LOG could hide.
+        eprintln!("Warning: {notice}");
     }
 
     match cli.command {

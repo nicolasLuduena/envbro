@@ -4,7 +4,7 @@
 **Note**: This feature is scheduled for implementation after the core MVP is complete.
 
 **The Emergency**: A developer's laptop is stolen, or the vault passphrase/key is accidentally pasted into a public chat.
-**The Consequence**: The attacker can read every blob encrypted with that key (because the old key works on old data).
+**The Consequence**: The attacker can read every entry encrypted with that key (because the old key works on old data).
 
 You cannot "un-leak" a key. Once it's out, the **History is Compromised**.
 However, we must protect the **Future**.
@@ -12,9 +12,9 @@ However, we must protect the **Future**.
 ## Protocol 1: The "Vault Rotation" (Protecting the Future)
 Use this when you want to revoke access for a specific user or group going forward.
 
-1.  **Generate a New Key**: Derive `VaultKey_v2` from a new passphrase.
-2.  **Re-Encrypt Head**: Take the *current* `.env` state, encrypt it with `VaultKey_v2`, and store it as new blobs.
-3.  **Update Manifest**: Point the manifest at the new blobs and mark the change (e.g., `KeyRotation: true`).
+1.  **Generate a New Key**: Create a random `VaultKey_v2`, and protect it with a new passphrase.
+2.  **Re-Encrypt Head**: Take the *current* `.env` state, encrypt it with `VaultKey_v2`, and store it as new entry files.
+3.  **Update the Vault**: Replace `vault.json` in one step, so that it holds the new protected key and points at the new entry files.
     *   *Effect*: The compromised user (with `VaultKey_v1`) can still read old copies of the vault, but will fail to decrypt any new ones.
 
 ## Protocol 2: The "Scorched Earth" (Mitigating the Past)
@@ -31,4 +31,3 @@ Use this when the actual secrets (API Keys) are compromised.
 
 ## Implementation Requirements
 - [ ] Add `envbro rotate-key` command (Protocol 1).
-- [ ] Add manifest metadata to indicate "Key Changed".

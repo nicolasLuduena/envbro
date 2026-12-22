@@ -8,12 +8,16 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
 };
 use anyhow::{anyhow, bail, Result};
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 const NONCE_LEN: usize = 12;
+/// Far above any sensible cost, but low enough that a tampered vault can't exhaust the machine.
+const MAX_MEMORY_KIB: u32 = 1024 * 1024;
+const MAX_ITERATIONS: u32 = 64;
+const MAX_PARALLELISM: u32 = 64;
 const SEALED_KEY_CONTEXT: &[u8] = b"envbro vault key";
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {
@@ -65,7 +69,7 @@ impl VaultKey {
 }
 
 /// The vault key encrypted with a passphrase, safe to store.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct SealedKey {
     /// Stored, so that a vault still opens if the defaults change.
     argon2id: Argon2Cost,
@@ -75,7 +79,7 @@ pub struct SealedKey {
     key: Vec<u8>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Argon2Cost {
     memory_kib: u32,
     iterations: u32,
@@ -115,11 +119,24 @@ impl SealedKey {
 
 /// The key that seals the vault key.
 fn derive_key(passphrase: &SecretString, salt: &[u8], cost: &Argon2Cost) -> Result<VaultKey> {
+    if cost.memory_kib > MAX_MEMORY_KIB
+        || cost.iterations > MAX_ITERATIONS
+        || cost.parallelism > MAX_PARALLELISM
+    {
+        bail!("The vault asks for an unreasonable Argon2 cost, so it may have been tampered with");
+    }
     let params = Params::new(cost.memory_kib, cost.iterations, cost.parallelism, Some(32))
         .map_err(|e| anyhow!("Invalid Argon2 parameters: {e}"))?;
     let mut key = Zeroizing::new([0u8; 32]);
+    // Our own memory, because Argon2 doesn't wipe what it allocates itself.
+    let mut memory = Zeroizing::new(vec![Block::default(); params.block_count()]);
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into(passphrase.expose_secret().as_bytes(), salt, &mut *key)
+        .hash_password_into_with_memory(
+            passphrase.expose_secret().as_bytes(),
+            salt,
+            &mut *key,
+            memory.as_mut_slice(),
+        )
         .map_err(|e| anyhow!("Argon2 error: {e}"))?;
     Ok(VaultKey(key))
 }

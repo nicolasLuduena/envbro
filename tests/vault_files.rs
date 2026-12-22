@@ -2,7 +2,7 @@
 
 mod support;
 
-use envbro::vault::{EnvFile, UnlockedVault, Vault};
+use envbro::vault::{EnvFile, Expect, UnlockedVault, Vault};
 use secrecy::SecretString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -33,14 +33,19 @@ fn entry_file(root: &Path, known: &[PathBuf]) -> PathBuf {
 fn an_entry_under_another_name_does_not_open() {
     let dir = tempfile::tempdir().unwrap();
     let vault = unlocked(dir.path());
-    vault.put("web", "dev", &env_file("DB=dev")).unwrap();
+    vault
+        .put("web", "dev", &env_file("DB=dev"), Expect::Nothing)
+        .unwrap();
     let dev = entry_file(dir.path(), &[]);
-    vault.put("web", "prod", &env_file("DB=prod")).unwrap();
+    vault
+        .put("web", "prod", &env_file("DB=prod"), Expect::Nothing)
+        .unwrap();
     let prod = entry_file(dir.path(), std::slice::from_ref(&dev));
 
     fs::copy(&dev, &prod).unwrap();
     assert!(vault.get("web", "prod").is_err());
-    assert_eq!(vault.get("web", "dev").unwrap(), Some(env_file("DB=dev")));
+    let stored = vault.get("web", "dev").unwrap().unwrap();
+    assert_eq!(stored.file, env_file("DB=dev"));
 
     // Nor can the filename, which says where `set` writes, be changed.
     let index = dir.path().join("vault.json");
@@ -138,7 +143,9 @@ fn only_the_owner_can_read_the_vault() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("vault");
-    unlocked(&root).put("web", "dev", &env_file("A=1")).unwrap();
+    unlocked(&root)
+        .put("web", "dev", &env_file("A=1"), Expect::Nothing)
+        .unwrap();
 
     let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&root), 0o700);

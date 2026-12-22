@@ -78,7 +78,7 @@ The vault has a random key that encrypts every environment, and the passphrase p
 
 The vault is a folder of encrypted files, `~/.envbro` by default, and envbro never sends it anywhere. Several `envbro` processes can use it at once.
 
-The contents of your env files are encrypted. Project names, environment names and filenames are not.
+The contents of your env files are encrypted. Project names, environment names and filenames are not. envbro refuses contents that were changed or swapped, but it can't tell if someone who can write to the folder puts back an older version of it.
 
 To move a vault to another machine, copy the whole folder.
 

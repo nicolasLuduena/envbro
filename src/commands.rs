@@ -1,11 +1,11 @@
-use crate::vault::{EnvFile, UnlockedVault, Vault};
+use crate::vault::{EnvFile, Expect, StoredEntry, UnlockedVault, Vault};
 use anyhow::{bail, Context, Result};
 use console::Style;
 use dialoguer::{theme::ColorfulTheme, Confirm};
 use similar::{ChangeTag, TextDiff};
 use std::fs;
 use std::path::Path;
-use tracing::info;
+use tracing::{info, warn};
 
 pub struct RegisterArgs<'a> {
     pub project: &'a str,
@@ -50,10 +50,17 @@ pub fn read_env_file(path: &Path) -> Result<EnvFile> {
 }
 
 pub fn register(args: RegisterArgs<'_>, new: &EnvFile, vault: &UnlockedVault) -> Result<()> {
-    if let Some(old) = vault.get(args.project, args.env)? {
+    let stored = match vault.get(args.project, args.env) {
+        Err(e) if args.force => {
+            warn!("Can't compare with the stored env: {e:#}");
+            None
+        }
+        stored => stored.context("Can't show what would change (--force replaces it anyway)")?,
+    };
+    if let Some(StoredEntry { file: old, .. }) = &stored {
         if old.content != new.content {
             println!("What you have stored now vs What will be stored if you continue:");
-            print_diff(&text(&old)?, &text(new)?);
+            print_diff(&text(old)?, &text(new)?);
 
             if !args.force
                 && !Confirm::with_theme(&ColorfulTheme::default())
@@ -65,7 +72,12 @@ pub fn register(args: RegisterArgs<'_>, new: &EnvFile, vault: &UnlockedVault) ->
         }
     }
 
-    vault.put(args.project, args.env, new)?;
+    let expect = match &stored {
+        _ if args.force => Expect::Anything,
+        Some(shown) => Expect::Entry(&shown.id),
+        None => Expect::Nothing,
+    };
+    vault.put(args.project, args.env, new, expect)?;
     info!(
         "Environment {}/{} registered successfully",
         args.project, args.env
@@ -75,7 +87,7 @@ pub fn register(args: RegisterArgs<'_>, new: &EnvFile, vault: &UnlockedVault) ->
 }
 
 pub fn set_env(args: SetArgs<'_>, vault: &UnlockedVault) -> Result<()> {
-    let stored = get_existing(vault, args.project, args.env)?;
+    let stored = get_existing(vault, args.project, args.env)?.file;
     let target_file_path = std::env::current_dir()?.join(&stored.filename);
     let new_content = text(&stored)?;
 
@@ -121,12 +133,14 @@ pub fn set_env(args: SetArgs<'_>, vault: &UnlockedVault) -> Result<()> {
 
 pub fn remove(args: RmArgs<'_>, vault: &UnlockedVault) -> Result<()> {
     // With --force the content isn't needed, so a damaged entry can be removed too.
-    if !args.force {
+    let shown = if args.force {
+        None
+    } else {
         let stored = get_existing(vault, args.project, args.env)?;
         if !Confirm::with_theme(&ColorfulTheme::default())
             .with_prompt(format!(
                 "Are you sure you want to remove this?:\n\n{}",
-                String::from_utf8_lossy(&stored.content)
+                String::from_utf8_lossy(&stored.file.content)
             ))
             .interact()?
         {
@@ -139,9 +153,11 @@ pub fn remove(args: RmArgs<'_>, vault: &UnlockedVault) -> Result<()> {
         {
             return Ok(());
         }
-    }
+        Some(stored.id)
+    };
 
-    vault.delete(args.project, args.env)?;
+    let expect = shown.as_deref().map_or(Expect::Anything, Expect::Entry);
+    vault.delete(args.project, args.env, expect)?;
     info!("Removed env: {}", args.env);
 
     Ok(())
@@ -168,13 +184,13 @@ pub fn list(args: ListArgs<'_>, vault: &Vault) -> Result<()> {
 }
 
 pub fn show(args: ShowArgs<'_>, vault: &UnlockedVault) -> Result<()> {
-    let stored = get_existing(vault, args.project, args.env)?;
+    let stored = get_existing(vault, args.project, args.env)?.file;
     println!("{}", String::from_utf8_lossy(&stored.content));
 
     Ok(())
 }
 
-fn get_existing(vault: &UnlockedVault, project: &str, env: &str) -> Result<EnvFile> {
+fn get_existing(vault: &UnlockedVault, project: &str, env: &str) -> Result<StoredEntry> {
     vault.get(project, env)?.context("Environment not found")
 }
 
