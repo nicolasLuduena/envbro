@@ -17,3 +17,4 @@
 - `tests/hidden_values.rs`
 - `tests/secrets_terminal.rs`
 - `tests/vault_v1.rs`
+- `tests/guide.rs`
