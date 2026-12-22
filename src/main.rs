@@ -2,6 +2,7 @@ mod commands;
 mod network;
 mod security;
 mod store;
+mod update;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -78,6 +79,8 @@ enum Commands {
         /// Environment name
         env: String,
     },
+    /// Updates envbro to the latest release
+    Update,
 }
 
 #[tokio::main]
@@ -91,6 +94,11 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+
+    // Needs neither the vault nor the passphrase.
+    if let Commands::Update = cli.command {
+        return update::run();
+    }
 
     // Initialize store
     let store = crate::store::iroh::IrohStore::new().await?;
@@ -216,6 +224,7 @@ async fn main() -> Result<()> {
             )
             .await?
         }
+        Commands::Update => unreachable!("handled before opening the vault"),
     }
 
     Ok(())

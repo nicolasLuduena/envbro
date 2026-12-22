@@ -11,7 +11,7 @@ One version number must always mean the same code, because an updater compares n
 
 ## Release files
 
-`install.sh` relies on these names, and any other updater can too. Installed copies of envbro and old copies of the script keep asking for them, so don't rename them.
+`install.sh` and `envbro update` rely on these names. Installed copies of envbro and old copies of the script keep asking for them, so don't rename them.
 
 | Platform | File |
 | --- | --- |
@@ -28,6 +28,8 @@ One version number must always mean the same code, because an updater compares n
 ## URLs
 
 No GitHub API call is needed. Both forms answer with redirects.
+
+To try unpublished files, serve them under the same paths and set `ENVBRO_RELEASES_URL`, which replaces `https://github.com/nicolasLuduena/envbro/releases` for both `install.sh` and `envbro update`.
 
 - Latest: `https://github.com/nicolasLuduena/envbro/releases/latest/download/<file>`
 - One version: `https://github.com/nicolasLuduena/envbro/releases/download/v<version>/<file>`

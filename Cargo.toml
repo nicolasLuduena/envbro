@@ -25,6 +25,8 @@ argon2 = "0.5"
 rand = "0.8"
 zeroize = "1.7"
 secrecy = "0.10.3"
+semver = "1.0"
+sha2 = "0.10"
 iroh-blobs = "0.35"
 iroh = { version = "0.35", features = ["discovery-local-network"] }
 tokio = { version = "1", features = ["full"] }

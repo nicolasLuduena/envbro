@@ -12,6 +12,7 @@ Tired of juggling multiple environment files? EnvBro is here to help! This CLI (
 * **List**: List all environments available for a project or globally using `envbro list`.
 * **Show**: View the contents of a stored environment file.
 * **Share**: Share an environment peer-to-peer securely.
+* **Update**: Move to the latest release with `envbro update`.
 
 **Installation**
 ---------------
@@ -97,6 +98,18 @@ envbro share <project_name> <environment>
 This will generate a ticket that you can share with another user to let them `register` this environment securely.
 
 The blob is transferred still encrypted, so the recipient needs the passphrase the environment was registered with to `set` or `show` it.
+
+### Update
+
+Install the latest release over the `envbro` you are running:
+
+```bash
+envbro update
+```
+
+It downloads with `curl` and verifies the checksum before replacing anything, so a failed update leaves the current version in place. envbro never looks for updates on its own.
+
+If you installed envbro with Cargo, this only prints the command to use instead: `cargo install envbro`.
 
 ### Passphrase
 
