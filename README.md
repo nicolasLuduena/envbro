@@ -6,12 +6,11 @@ Tired of juggling multiple environment files? EnvBro is here to help! This CLI (
 **Features**
 ------------
 
-* **Register**: Add a new environment to a project using `envbro register`. Supports local files or remote P2P tickets.
+* **Register**: Add a new environment to a project from a local file using `envbro register`.
 * **Set**: Set the environment for a project by running `envbro set`.
 * **Rm**: Remove an environment from a project with `envbro rm`.
 * **List**: List all environments available for a project or globally using `envbro list`.
 * **Show**: View the contents of a stored environment file.
-* **Share**: Share an environment peer-to-peer securely.
 
 **Installation**
 ---------------
@@ -27,19 +26,13 @@ cargo install envbro
 
 ### Register New Environment
 
-Add a new environment to a project. You can register a local file or download one from a remote peer using a ticket.
+Add a new environment to a project from a local file:
 
-**From local file:**
 ```bash
 envbro register <project_name> <environment> --path=<file_path>
 ```
 
-**From remote ticket:**
-```bash
-envbro register <project_name> <environment> --ticket=<iroh_ticket> [--filename=<target_filename>]
-```
-
-Replace `<project_name>`, `<environment>`, `<file_path>`, and `<iroh_ticket>` with your actual values.
+Replace `<project_name>`, `<environment>` and `<file_path>` with your actual values. The first environment you register creates the vault.
 
 ### Set Environment
 
@@ -75,30 +68,28 @@ View the contents of an environment file:
 envbro show <project_name> <environment>
 ```
 
-### Share Environment
-
-Share an environment with another peer:
-
-```bash
-envbro share <project_name> <environment>
-```
-This will generate a ticket that you can share with another user to let them `register` this environment securely.
-
-The blob is transferred still encrypted, so the recipient needs the passphrase the environment was registered with to `set` or `show` it.
-
 ### Passphrase
 
-Each environment is encrypted with the passphrase given when it was registered and nothing checks that passphrases match across environments, so use one passphrase per vault.
+One passphrase opens the whole vault: the one you give when you register the first environment. envbro rejects any other, so a typo can't add an environment that your usual passphrase won't open.
+
+The vault has a random key that encrypts every environment, and the passphrase protects that key. If you forget the passphrase, the vault can't be opened.
+
+### The Vault
+
+The vault is a folder of encrypted files, `~/.envbro` by default, and envbro never sends it anywhere. Several `envbro` processes can use it at once.
+
+The contents of your env files are encrypted. Project names, environment names and filenames are not. envbro refuses contents that were changed or swapped, but it can't tell if someone who can write to the folder puts back an older version of it.
+
+To move a vault to another machine, copy the whole folder.
+
+### Vaults From Older Versions
+
+Older versions of envbro kept the vault in an [Iroh](https://iroh.computer) database (`iroh-data`), which this version can't open. envbro tells you when it finds one. Register your env files again to start a new vault in the same folder. envbro leaves the old files (`iroh-data` and `manifest.json`) as they are, so you can delete them once you don't need them.
 
 ### Environment Variables
 
 * `ENVBRO_PASSPHRASE`: use this passphrase instead of prompting for one.
 * `ENVBRO_ROOT`: keep the vault in this directory instead of `~/.envbro`.
-
-**Acknowledgments**
------------------
-
-EnvBro is powered by [Iroh](https://iroh.computer), which provides the robust peer-to-peer networking capabilities that make secure environment sharing possible.
 
 **Troubleshooting**
 -----------------

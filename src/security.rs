@@ -1,93 +1,145 @@
+//! The vault key, and how a passphrase protects it.
+//!
+//! A vault has one random [`VaultKey`], which encrypts every entry. The passphrase never encrypts
+//! an entry: it only opens the [`SealedKey`], the form in which the vault key is stored.
+
 use aes_gcm::{
-    aead::{Aead, AeadCore, KeyInit, OsRng},
+    aead::{rand_core::RngCore, Aead, AeadCore, KeyInit, OsRng, Payload},
     Aes256Gcm, Nonce,
 };
-use anyhow::Result;
-use argon2::{
-    password_hash::{rand_core::RngCore, PasswordHasher, SaltString},
-    Argon2,
-};
+use anyhow::{anyhow, bail, Result};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use secrecy::{ExposeSecret, SecretString};
-use zeroize::Zeroize;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
-pub type Key = [u8; 32];
+const NONCE_LEN: usize = 12;
+/// Far above any sensible cost, but low enough that a tampered vault can't exhaust the machine.
+const MAX_MEMORY_KIB: u32 = 1024 * 1024;
+const MAX_ITERATIONS: u32 = 64;
+const MAX_PARALLELISM: u32 = 64;
+const SEALED_KEY_CONTEXT: &[u8] = b"envbro vault key";
 
-/// Derives a 32-byte key from a passphrase and salt using Argon2.
-pub fn derive_key(passphrase: &SecretString, salt: &[u8]) -> Result<Key> {
-    let mut key = [0u8; 32];
-    let argon2 = Argon2::default();
-    let salt_string =
-        SaltString::encode_b64(salt).map_err(|e| anyhow::anyhow!("Invalid salt: {}", e))?;
+pub fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut bytes = [0u8; N];
+    OsRng.fill_bytes(&mut bytes);
+    bytes
+}
 
-    let password_hash = argon2
-        .hash_password(passphrase.expose_secret().as_bytes(), &salt_string)
-        .map_err(|e| anyhow::anyhow!("Argon2 error: {}", e))?;
+/// An AES-256-GCM key. Its bytes are wiped when it is dropped, and so are the AES round keys after
+/// each use. The authentication key derived from it is not: `polyval` can't do that on x86.
+pub struct VaultKey(Zeroizing<[u8; 32]>);
 
-    let hash = password_hash
-        .hash
-        .ok_or_else(|| anyhow::anyhow!("No hash output"))?;
-
-    if hash.len() != 32 {
-        return Err(anyhow::anyhow!("Derived key length mismatch"));
+impl VaultKey {
+    pub fn generate() -> Self {
+        Self(Zeroizing::new(random_bytes()))
     }
 
-    key.copy_from_slice(hash.as_bytes());
-    Ok(key)
-}
-
-/// Generate a random 16-byte salt for Argon2
-pub fn generate_salt() -> [u8; 16] {
-    let mut salt = [0u8; 16];
-    OsRng.fill_bytes(&mut salt);
-    salt
-}
-
-/// Encrypts data using AES-256-GCM.
-/// Returns a vector containing [SALT (16) | NONCE (12) | CIPHERTEXT + TAG].
-pub fn encrypt(data: &[u8], passphrase: &SecretString) -> Result<Vec<u8>> {
-    let salt = generate_salt();
-    let mut key = derive_key(passphrase, &salt)?;
-
-    let cipher = Aes256Gcm::new(&key.into());
-    let nonce = Aes256Gcm::generate_nonce(&mut OsRng); // 96-bits; unique per message
-
-    let ciphertext = cipher
-        .encrypt(&nonce, data)
-        .map_err(|e| anyhow::anyhow!("Encryption failure: {}", e))?;
-
-    let mut result = Vec::with_capacity(salt.len() + nonce.len() + ciphertext.len());
-    result.extend_from_slice(&salt);
-    result.extend_from_slice(nonce.as_slice());
-    result.extend_from_slice(&ciphertext);
-
-    // Zeroize key from memory
-    key.zeroize();
-
-    Ok(result)
-}
-
-/// Decrypts data using AES-256-GCM.
-/// Expects data format: [SALT (16) | NONCE (12) | CIPHERTEXT + TAG]
-pub fn decrypt(data: &[u8], passphrase: &SecretString) -> Result<Vec<u8>> {
-    if data.len() < 16 + 12 {
-        return Err(anyhow::anyhow!("Data too short to contain salt and nonce"));
+    /// Returns [NONCE (12) | CIPHERTEXT + TAG]. Decrypting needs the same `context`, which is
+    /// authenticated but not stored.
+    pub fn encrypt(&self, data: &[u8], context: &[u8]) -> Result<Vec<u8>> {
+        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+        let payload = Payload {
+            msg: data,
+            aad: context,
+        };
+        let ciphertext = self
+            .cipher()
+            .encrypt(&nonce, payload)
+            .map_err(|e| anyhow!("Encryption failure: {e}"))?;
+        Ok([nonce.as_slice(), &ciphertext].concat())
     }
 
-    let (salt, rest) = data.split_at(16);
-    let (nonce_bytes, ciphertext) = rest.split_at(12);
+    pub fn decrypt(&self, data: &[u8], context: &[u8]) -> Result<Vec<u8>> {
+        if data.len() < NONCE_LEN {
+            bail!("Data too short to contain a nonce");
+        }
+        let (nonce, ciphertext) = data.split_at(NONCE_LEN);
+        let payload = Payload {
+            msg: ciphertext,
+            aad: context,
+        };
+        self.cipher()
+            .decrypt(Nonce::from_slice(nonce), payload)
+            .map_err(|_| anyhow!("Decryption failed (wrong key or changed data)"))
+    }
 
-    let mut key = derive_key(passphrase, salt)?;
-    let cipher = Aes256Gcm::new(&key.into());
-    let nonce = Nonce::from_slice(nonce_bytes);
+    fn cipher(&self) -> Aes256Gcm {
+        Aes256Gcm::new(self.0.as_slice().into())
+    }
+}
 
-    let plaintext = cipher
-        .decrypt(nonce, ciphertext)
-        .map_err(|_| anyhow::anyhow!("Decryption failed (invalid passphrase or corrupted data)"))?;
+/// The vault key encrypted with a passphrase, safe to store.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct SealedKey {
+    /// Stored, so that a vault still opens if the defaults change.
+    argon2id: Argon2Cost,
+    #[serde(with = "hex")]
+    salt: [u8; 16],
+    #[serde(with = "hex")]
+    key: Vec<u8>,
+}
 
-    // Zeroize key from memory
-    key.zeroize();
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Argon2Cost {
+    memory_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+}
 
-    Ok(plaintext)
+impl SealedKey {
+    pub fn seal(key: &VaultKey, passphrase: &SecretString) -> Result<Self> {
+        let argon2id = Argon2Cost {
+            memory_kib: Params::DEFAULT_M_COST,
+            iterations: Params::DEFAULT_T_COST,
+            parallelism: Params::DEFAULT_P_COST,
+        };
+        let salt = random_bytes();
+        let sealed =
+            derive_key(passphrase, &salt, &argon2id)?.encrypt(&*key.0, SEALED_KEY_CONTEXT)?;
+        Ok(Self {
+            argon2id,
+            salt,
+            key: sealed,
+        })
+    }
+
+    pub fn open(&self, passphrase: &SecretString) -> Result<VaultKey> {
+        let key = derive_key(passphrase, &self.salt, &self.argon2id)?
+            .decrypt(&self.key, SEALED_KEY_CONTEXT)
+            .map(Zeroizing::new)
+            .map_err(|_| anyhow!("Wrong passphrase: it doesn't open this vault"))?;
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        if key.len() != bytes.len() {
+            bail!("The vault key has the wrong length");
+        }
+        bytes.copy_from_slice(&key);
+        Ok(VaultKey(bytes))
+    }
+}
+
+/// The key that seals the vault key.
+fn derive_key(passphrase: &SecretString, salt: &[u8], cost: &Argon2Cost) -> Result<VaultKey> {
+    if cost.memory_kib > MAX_MEMORY_KIB
+        || cost.iterations > MAX_ITERATIONS
+        || cost.parallelism > MAX_PARALLELISM
+    {
+        bail!("The vault asks for an unreasonable Argon2 cost, so it may have been tampered with");
+    }
+    let params = Params::new(cost.memory_kib, cost.iterations, cost.parallelism, Some(32))
+        .map_err(|e| anyhow!("Invalid Argon2 parameters: {e}"))?;
+    let mut key = Zeroizing::new([0u8; 32]);
+    // Our own memory, because Argon2 doesn't wipe what it allocates itself.
+    let mut memory = Zeroizing::new(vec![Block::default(); params.block_count()]);
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into_with_memory(
+            passphrase.expose_secret().as_bytes(),
+            salt,
+            &mut *key,
+            memory.as_mut_slice(),
+        )
+        .map_err(|e| anyhow!("Argon2 error: {e}"))?;
+    Ok(VaultKey(key))
 }
 
 #[cfg(test)]
@@ -95,25 +147,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_encrypt_decrypt() {
-        let passphrase = SecretString::from("soy batman");
-        let data = b"secret data";
+    fn data_opens_only_with_its_key_and_context() {
+        let key = VaultKey::generate();
+        let encrypted = key.encrypt(b"secret data", b"here").unwrap();
 
-        let encrypted = encrypt(data, &passphrase).expect("Encryption failed");
-        assert_ne!(data, encrypted.as_slice());
-
-        let decrypted = decrypt(&encrypted, &passphrase).expect("Decryption failed");
-        assert_eq!(data, decrypted.as_slice());
+        assert_eq!(key.decrypt(&encrypted, b"here").unwrap(), b"secret data");
+        assert!(key.decrypt(&encrypted, b"there").is_err());
+        assert!(VaultKey::generate().decrypt(&encrypted, b"here").is_err());
+        assert!(key.decrypt(b"short", b"here").is_err());
     }
 
     #[test]
-    fn test_wrong_passphrase() {
-        let passphrase = SecretString::from("i'm batman");
-        let data = b"secret data";
+    fn sealed_key_opens_only_with_its_passphrase() {
+        let key = VaultKey::generate();
+        let encrypted = key.encrypt(b"secret data", b"").unwrap();
+        let sealed = SealedKey::seal(&key, &SecretString::from("i'm batman")).unwrap();
 
-        let encrypted = encrypt(data, &passphrase).expect("Encryption failed");
+        // Through its stored form, as a later envbro process sees it.
+        let stored = serde_json::to_string(&sealed).unwrap();
+        let sealed: SealedKey = serde_json::from_str(&stored).unwrap();
 
-        let result = decrypt(&encrypted, &SecretString::from("wrongpassword"));
-        assert!(result.is_err());
+        let opened = sealed.open(&SecretString::from("i'm batman")).unwrap();
+        assert_eq!(opened.decrypt(&encrypted, b"").unwrap(), b"secret data");
+        assert!(sealed.open(&SecretString::from("i'm batmam")).is_err());
     }
 }
