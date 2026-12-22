@@ -1,3 +1,5 @@
+mod update;
+
 use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use envbro::access::{OpenVault, Purpose};
@@ -162,6 +164,8 @@ enum Commands {
         #[arg(long, conflicts_with = "command")]
         skill: bool,
     },
+    /// Updates envbro to the latest release
+    Update,
 }
 
 fn parse_description_of_key(text: &str) -> Result<(Key, String)> {
@@ -183,6 +187,11 @@ fn main() -> Result<ExitCode> {
         .init();
 
     let cli = parse_args(std::env::args_os()).unwrap_or_else(|e| e.exit());
+
+    // Needs neither the vault nor the passphrase.
+    if let Commands::Update = cli.command {
+        return update::run().map(|()| ExitCode::SUCCESS);
+    }
 
     // Before anything looks at the vault, which may not exist or be damaged.
     if let Commands::Help { command, skill } = cli.command {
@@ -335,7 +344,11 @@ fn main() -> Result<ExitCode> {
             || open(&vault, Purpose::Show(secret(&project, &env))),
         ),
         Commands::Unlock { reuse_approval } => keeper::unlock(&vault, reuse_approval),
-        Commands::Help { .. } | Commands::Setup { .. } | Commands::Lock | Commands::Keeper => {
+        Commands::Update
+        | Commands::Help { .. }
+        | Commands::Setup { .. }
+        | Commands::Lock
+        | Commands::Keeper => {
             unreachable!("handled above")
         }
     }?;

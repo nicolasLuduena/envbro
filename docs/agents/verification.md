@@ -27,3 +27,4 @@
 - `tests/fingerprint_setup.rs`
 - `tests/fingerprint_guide.rs`
 - `tests/install.rs`
+- `tests/update.rs`

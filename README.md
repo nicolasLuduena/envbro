@@ -16,6 +16,7 @@ Tired of juggling multiple environment files? EnvBro is here to help! This CLI (
 * **Rm**: Remove an environment from a project with `envbro rm`.
 * **List**: List all environments available for a project or globally using `envbro list`.
 * **Show**: View the contents of a stored environment file.
+* **Update**: Move to the latest release with `envbro update`.
 
 **Installation**
 ---------------
@@ -243,6 +244,18 @@ This only works at a terminal, so that scripts and agents don't print secrets by
 ### Names
 
 Project and environment names have 1 to 64 characters: ASCII letters, digits, `.`, `_` and `-`. They can't start with `.` or `-`. envbro rejects any other name. Keys have ASCII letters, digits, `_`, `.` and `-`, and start with a letter or `_`.
+
+### Update
+
+Install the latest release over the `envbro` you are running:
+
+```bash
+envbro update
+```
+
+It verifies the checksum before replacing anything, so a failed update leaves the current version in place. envbro never looks for updates on its own. Downloads use `curl` with your usual proxy and certificate settings, including those in `~/.curlrc`.
+
+If you installed envbro with Cargo, this only prints the command to use instead: `cargo install envbro --root <directory>`, with the directory it was installed into. That command installs the version on crates.io, even if you had built envbro from a Git repository or a local copy.
 
 ### Passphrase
 

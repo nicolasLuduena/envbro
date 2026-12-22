@@ -12,6 +12,7 @@ on:
       - install.sh
       - src/**
       - tests/install*.rs
+      - tests/update*.rs
       - Cargo.toml
       - Cargo.lock
 
@@ -70,7 +71,7 @@ jobs:
           if-no-files-found: error
 
   test:
-    name: Test the installer on ${{ matrix.runner }}
+    name: Test installing and updating on ${{ matrix.runner }}
     runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
@@ -83,7 +84,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-      - run: cargo test --locked --test install --test install_local
+      - run: cargo test --locked --test install --test install_local --test update --test update_local
 
   checksums:
     name: Checksums
