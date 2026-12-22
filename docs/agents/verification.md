@@ -24,3 +24,10 @@
 - `tests/fingerprint_locking.rs`
 - `tests/fingerprint_setup.rs`
 - `tests/fingerprint_guide.rs`
+- `tests/support/unix_terminal.rs`
+- `tests/support/recovery.rs`
+- `tests/passphrase.rs`
+- `tests/recovery_key.rs`
+- `tests/new_vault_key.rs`
+- `tests/passphrase_secrecy.rs`
+- `tests/fingerprint_passphrase.rs`
