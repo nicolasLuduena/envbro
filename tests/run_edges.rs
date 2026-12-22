@@ -257,11 +257,14 @@ fn a_shutdown_in_the_background_has_time_to_finish() {
 fn a_signal_for_the_whole_group_counts_once() {
     use std::os::unix::process::CommandExt;
     let sb = sandbox();
-    let script = "trap 'exit 5' TERM INT; (trap '' TERM INT; echo ready; sleep 2; echo saved) & \
-                  wait";
-    for name in ["-TERM", "-INT"] {
+    // After a Ctrl-C, envbro waits for the background without a limit.
+    for (name, seconds) in [("-TERM", "2"), ("-INT", "4.5")] {
+        let script = format!(
+            "trap 'exit 5' TERM INT; \
+             (trap '' TERM INT; echo ready; sleep {seconds}; echo saved) & wait"
+        );
         let mut child = Command::new(BIN)
-            .args(["run", "web/dev", "--", "sh", "-c", script])
+            .args(["run", "web/dev", "--", "sh", "-c", &script])
             .envs(sb.envs(PASS))
             .stdout(Stdio::piped())
             .process_group(0)

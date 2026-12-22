@@ -103,7 +103,6 @@ struct OpenedIndex {
 struct Unread {
     project: String,
     env: String,
-    id: String,
     /// If not, somebody may have made it up, and the entry isn't in the index.
     has_valid_name: bool,
     error: Error,
@@ -505,7 +504,7 @@ impl UnlockedVault {
     }
 
     pub fn delete(&self, project: &str, env: &str, expect: Expect<'_>) -> Result<()> {
-        self.update(|index| {
+        self.update_giving_up(Some((project, env)), |index| {
             index.check(project, env, expect)?;
             let envs = index.projects.get_mut(project);
             let Some(envs) = envs.filter(|envs| envs.contains_key(env)) else {
@@ -521,6 +520,15 @@ impl UnlockedVault {
 
     /// Runs `change` on the index with other processes locked out, then removes leftovers.
     fn update(&self, change: impl FnOnce(&mut Index) -> Result<()>) -> Result<()> {
+        self.update_giving_up(None, change)
+    }
+
+    /// As `update`, but the content of this entry may be lost.
+    fn update_giving_up(
+        &self,
+        entry: Option<(&str, &str)>,
+        change: impl FnOnce(&mut Index) -> Result<()>,
+    ) -> Result<()> {
         let _lock = self.vault.lock_exclusive()?;
         let OpenedIndex {
             mut index,
@@ -528,9 +536,9 @@ impl UnlockedVault {
             unread,
             misnamed,
         } = self.load_index()?;
-        let result = change(&mut index)
-            .and_then(|()| check_nothing_is_lost(&index, unread, &misnamed))
-            .and_then(|()| self.save(&index, sealed_keys));
+        // Before `change`, which may write a file.
+        check_nothing_is_lost(entry, unread, &misnamed)?;
+        let result = change(&mut index).and_then(|()| self.save(&index, sealed_keys));
         // Also after a failure, which may be about a full disk.
         if let Err(e) = self.remove_leftovers() {
             warn!("Failed to clean up the vault: {e:#}");
@@ -541,6 +549,11 @@ impl UnlockedVault {
     /// Needs the exclusive lock.
     fn remove_leftovers(&self) -> Result<()> {
         // Read again, because a failed save may or may not have replaced it.
+        if matches!(self.vault.load_existing()?, LockedVault::V1(_)) {
+            // Its index may lack entries that `vault.json` has. The next change that is saved
+            // upgrades the vault and cleans up.
+            return Ok(());
+        }
         let index = self.load_index()?.index;
         let used = index.entries().map(|entry| entry.id.as_str()).collect();
         self.vault.remove_leftovers(&used)
@@ -617,7 +630,6 @@ impl UnlockedVault {
                         unread.push(Unread {
                             project: project.clone(),
                             env: env.clone(),
-                            id: entry.id.clone(),
                             has_valid_name,
                             error,
                         });
@@ -731,18 +743,15 @@ impl UnlockedVault {
     }
 }
 
-/// Fails if saving the index of a version 1 vault would lose something. The error names files, and no
-/// entries: somebody without the passphrase may have made those up.
+/// Fails if saving the index of a version 1 vault would lose something other than the entry
+/// `given_up`. The error names files, and no entries: somebody without the passphrase may have made
+/// those up.
 fn check_nothing_is_lost(
-    index: &Index,
+    given_up: Option<(&str, &str)>,
     mut unread: Vec<Unread>,
     misnamed: &[PathBuf],
 ) -> Result<()> {
-    // The others were just replaced or removed.
-    unread.retain(|u| {
-        let entry = index.get(&u.project, &u.env);
-        !u.has_valid_name || entry.is_some_and(|entry| entry.id == u.id)
-    });
+    unread.retain(|u| !u.has_valid_name || given_up != Some((&u.project, &u.env)));
     if !unread.is_empty() {
         let errors: Vec<_> = unread.iter().map(|u| format!("{:#}", u.error)).collect();
         bail!(

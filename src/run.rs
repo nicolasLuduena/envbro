@@ -80,7 +80,9 @@ pub fn run(command: &[OsString], variables: &[(String, String)]) -> Result<u8> {
     };
     let mut raw = at_terminal.then(RawMode::start).transpose()?;
 
-    // Whether the command may have ended without envbro knowing yet.
+    // The command can end between `try_wait` in `update_status` and `pending`, which then takes the
+    // SIGCHLD. Nothing else may wake envbro after that if another process holds the output open, so
+    // it would wait forever. Then this is true, and the next round checks before it waits.
     let mut look_again = false;
     loop {
         if !look_again {
@@ -310,6 +312,10 @@ impl Session {
         };
         // Once it was waited for, another process may have its id.
         if self.status.is_some() {
+            if !had_ended && matches!(signal, SIGINT | SIGQUIT) {
+                // It was for the command, which has handled it and ended in the meantime.
+                return;
+            }
             self.ending = Some(signal);
             self.interrupted |= had_ended;
             self.deadline.get_or_insert_with(|| Instant::now() + GRACE);

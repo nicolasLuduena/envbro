@@ -9,7 +9,9 @@ use secrecy::SecretString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use support::{assert_unreadable, copy_dir, data_snapshot, files, text, Sandbox, PASS, WRONG};
+use support::{
+    assert_unreadable, copy_dir, data_snapshot, files, snapshot, text, Sandbox, PASS, WRONG,
+};
 
 fn old_vault() -> Sandbox {
     let sb = Sandbox::new();
@@ -331,12 +333,9 @@ fn an_invalid_name_is_not_printed_if_its_file_can_not_be_read() {
     assert!(!text(&out).contains("curl"), "{out:?}");
 }
 
-/// The envbro that made the vault took any name. No command of this one could reach the entry, and
-/// the older one couldn't open the vault any more.
-#[test]
-fn a_vault_with_a_genuine_invalid_name_is_not_upgraded() {
-    let sb = old_vault();
-    let mut json = vault_json(&sb);
+/// Adds a genuine entry `my app/dev`, as the envbro of version 1 would. Returns its id.
+fn add_misnamed(sb: &Sandbox) -> &'static str {
+    let mut json = vault_json(sb);
     let sealed: SealedKey = serde_json::from_value(json["key"].clone()).unwrap();
     let (key, _) = sealed.upgrade_v1(&SecretString::from(PASS)).unwrap();
     let context = serde_json::to_vec(&("envbro entry", "my app", "dev", ".env")).unwrap();
@@ -344,8 +343,16 @@ fn a_vault_with_a_genuine_invalid_name_is_not_upgraded() {
     let entry = key.encrypt(b"APP_KEY=app-canary\n", &context).unwrap();
     fs::write(sb.vault().join("entries").join(id), entry).unwrap();
     json["projects"]["my app"] = serde_json::json!({"dev": {"filename": ".env", "id": id}});
-    write_vault_json(&sb, &json);
+    write_vault_json(sb, &json);
+    id
+}
 
+/// The envbro that made the vault took any name. No command of this one could reach the entry, and
+/// the older one couldn't open the vault any more.
+#[test]
+fn a_vault_with_a_genuine_invalid_name_is_not_upgraded() {
+    let sb = old_vault();
+    let id = add_misnamed(&sb);
     let before = data_snapshot(&sb.vault());
     let out = sb.list();
     assert!(out.status.success(), "{out:?}");
@@ -359,5 +366,94 @@ fn a_vault_with_a_genuine_invalid_name_is_not_upgraded() {
         assert!(text(&out).contains(part), "{part}: {out:?}");
     }
     assert!(!text(&out).contains("my app"), "{out:?}");
+    assert!(data_snapshot(&sb.vault()) == before);
+}
+
+/// Not even a file that seems to be damaged: it may be one that is still being synced.
+#[test]
+fn an_old_vault_that_is_not_upgraded_keeps_every_file() {
+    for state in ["unreadable", "damaged", "missing"] {
+        for valid_name in [true, false] {
+            let sb = old_vault();
+            let id = add_misnamed(&sb);
+            let mut entry = sb.vault().join("entries").join(id);
+            if valid_name {
+                // Not next to an invalid name, which would keep the vault from being upgraded.
+                fs::remove_file(&entry).unwrap();
+                let mut json = vault_json(&sb);
+                json["projects"].as_object_mut().unwrap().remove("my app");
+                write_vault_json(&sb, &json);
+                // web/prod
+                entry = sb.vault().join("entries/2da9bc4a6b483c1963a4e6efd5e37d8e");
+            }
+            // Those that are lost don't keep the vault from being upgraded, but this one does.
+            let mut unreadable = vec![sb.vault().join(STAGING)];
+            match state {
+                "unreadable" => unreadable = vec![entry],
+                "damaged" => fs::write(entry, "garbage").unwrap(),
+                _ => fs::remove_file(entry).unwrap(),
+            }
+            let mode = |mode| {
+                for file in &unreadable {
+                    fs::set_permissions(file, fs::Permissions::from_mode(mode)).unwrap();
+                }
+            };
+            let before = snapshot(&sb.vault());
+            mode(0o000);
+            if fs::read(&unreadable[0]).is_ok() {
+                eprintln!("skipped, because root can read every file");
+                return;
+            }
+
+            let new = sb.source("NEW_KEY=1\n");
+            for (args, works) in [
+                (&["list"][..], true),
+                (&["find"], true),
+                (&["run", "web/dev", "--", "true"], true),
+                (&["add", "web/dev", "NEW", "--description", "x"], false),
+                (&["add", "web/new", "NEW", "--description", "x"], false),
+                (
+                    &["describe", "web/dev", "API_KEY", "--description", "x"],
+                    false,
+                ),
+                (&["rm", "web", "dev", "--force"], false),
+                (
+                    &[
+                        "register",
+                        "web",
+                        "new",
+                        "--path",
+                        &new,
+                        "--describe",
+                        "NEW_KEY=x",
+                    ],
+                    false,
+                ),
+                (&["list"], true),
+            ] {
+                let out = sb.feed(PASS, args, "x");
+                let case = format!("{state}, valid name {valid_name}, {args:?}");
+                assert_eq!(out.status.success(), works, "{case}: {out:?}");
+                mode(0o600);
+                let after = snapshot(&sb.vault());
+                mode(0o000);
+                assert!(after == before, "{case}: {:?}", after.keys());
+            }
+            mode(0o600);
+        }
+    }
+}
+
+#[test]
+fn an_upgrade_that_can_not_be_written_deletes_nothing() {
+    let sb = old_vault();
+    let id = add_misnamed(&sb);
+    fs::write(sb.vault().join("entries").join(id), "garbage").unwrap();
+    let before = data_snapshot(&sb.vault());
+    let mut cmd = assert_cmd::Command::new("sh");
+    let script = "trap '' XFSZ; ulimit -f 0 && exec \"$0\" list";
+    cmd.args(["-c", script, support::BIN]);
+    let out = sb.finish(cmd, PASS, &sb.vault());
+    assert!(text(&out).contains("Failed to write vault.json"), "{out:?}");
     assert!(data_snapshot(&sb.vault()) == before);
 }
