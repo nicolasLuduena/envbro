@@ -58,6 +58,18 @@ pub struct StoredEntry {
     pub file: EnvFile,
 }
 
+/// The error, or its context, when what is stored for an entry is lost for good.
+#[derive(Debug)]
+pub struct LostEntry {
+    name: String,
+}
+
+impl std::fmt::Display for LostEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "The stored data of {} is damaged or missing", self.name)
+    }
+}
+
 /// What has to be stored for a change to go ahead. Another process may have changed it since the
 /// user was shown something and asked to confirm.
 #[derive(Clone, Copy)]
@@ -312,6 +324,9 @@ impl VaultFile {
 
 impl UnlockedVault {
     pub fn get(&self, project: &str, env: &str) -> Result<Option<StoredEntry>> {
+        let lost = || LostEntry {
+            name: format!("{project}/{env}"),
+        };
         let (EntryRef { filename, id }, encrypted) = {
             // So that a writer can't remove the entry between the two reads.
             let _lock = self.vault.lock_shared()?;
@@ -323,18 +338,18 @@ impl UnlockedVault {
             else {
                 return Ok(None);
             };
-            let dir = self.vault.entries_dir()?;
-            let path = dir
-                .context("The entries folder is missing")?
-                .join(&entry.id);
-            let encrypted =
-                read_file(&path).with_context(|| format!("Failed to read {}", path.display()))?;
+            self.vault.entries_dir()?;
+            let path = self.vault.root.join(ENTRIES_DIR).join(&entry.id);
+            let encrypted = match read_file(&path) {
+                Err(e) if e.kind() == ErrorKind::NotFound => Err(e).with_context(lost)?,
+                read => read.with_context(|| format!("Failed to read {}", path.display()))?,
+            };
             (entry, encrypted)
         };
         let content = self
             .key
             .decrypt(&encrypted, &entry_context(project, env, &filename)?)
-            .with_context(|| format!("The stored data of {project}/{env} is damaged"))?;
+            .with_context(lost)?;
         Ok(Some(StoredEntry {
             id,
             file: EnvFile { filename, content },

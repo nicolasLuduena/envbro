@@ -1,4 +1,4 @@
-use crate::vault::{EnvFile, Expect, StoredEntry, UnlockedVault, Vault};
+use crate::vault::{EnvFile, Expect, LostEntry, StoredEntry, UnlockedVault, Vault};
 use anyhow::{bail, Context, Result};
 use console::Style;
 use dialoguer::{theme::ColorfulTheme, Confirm};
@@ -51,11 +51,15 @@ pub fn read_env_file(path: &Path) -> Result<EnvFile> {
 
 pub fn register(args: RegisterArgs<'_>, new: &EnvFile, vault: &UnlockedVault) -> Result<()> {
     let stored = match vault.get(args.project, args.env) {
-        Err(e) if args.force => {
-            warn!("Can't compare with the stored env: {e:#}");
+        // Any other error may pass, and the stored env would still be there.
+        Err(e) if e.is::<LostEntry>() => {
+            if !args.force {
+                return Err(e.context("Can't show what would change (--force replaces it anyway)"));
+            }
+            warn!("Can't show what changes: {e:#}");
             None
         }
-        stored => stored.context("Can't show what would change (--force replaces it anyway)")?,
+        stored => stored?,
     };
     if let Some(StoredEntry { file: old, .. }) = &stored {
         if old.content != new.content {

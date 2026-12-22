@@ -26,7 +26,8 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
     bytes
 }
 
-/// An AES-256-GCM key, wiped from memory when dropped.
+/// An AES-256-GCM key. Its bytes are wiped when it is dropped, and so are the AES round keys after
+/// each use. The authentication key derived from it is not: `polyval` can't do that on x86.
 pub struct VaultKey(Zeroizing<[u8; 32]>);
 
 impl VaultKey {
