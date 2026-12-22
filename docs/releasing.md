@@ -1,11 +1,13 @@
 # Releasing
 
-1. Set `version` in `Cargo.toml`, build once so that `Cargo.lock` follows, and commit both.
+1. Set `version` in `Cargo.toml` to one that was never released, neither here nor on [crates.io](https://crates.io/crates/envbro/versions). Build once so that `Cargo.lock` follows, and commit both.
 2. Tag that commit `v<version>` and push the tag.
 
 [`release.yml`](../.github/workflows/release.yml) then builds every binary, tries `install.sh` on each platform with them, and creates the GitHub release. It stops before publishing if the tag doesn't match the version in `Cargo.toml`. A version with a hyphen, such as `v1.0.0-rc.1`, becomes a prerelease, which "latest" skips.
 
-Publishing to crates.io is separate: `cargo publish`.
+Publishing to crates.io is separate: run `cargo publish` on the tagged commit.
+
+One version number must always mean the same code, because an updater compares nothing else. So `v0.1.0` can't be tagged: crates.io already has a 0.1.0, built from older code.
 
 ## Release files
 
@@ -30,4 +32,4 @@ No GitHub API call is needed. Both forms answer with redirects.
 - Latest: `https://github.com/nicolasLuduena/envbro/releases/latest/download/<file>`
 - One version: `https://github.com/nicolasLuduena/envbro/releases/download/v<version>/<file>`
 
-`https://github.com/nicolasLuduena/envbro/releases/latest` redirects to `.../releases/tag/v<version>`, which gives the latest version number.
+`https://github.com/nicolasLuduena/envbro/releases/latest` redirects to `.../releases/tag/v<version>`, which gives the latest version number. While there is no release at all, it redirects to `.../releases` instead, so only read a version from a URL that contains `/releases/tag/v`.

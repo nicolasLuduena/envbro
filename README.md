@@ -25,7 +25,7 @@ curl -fsSL https://raw.githubusercontent.com/nicolasLuduena/envbro/main/install.
 This downloads the latest [release](https://github.com/nicolasLuduena/envbro/releases), verifies its checksum and installs `envbro` into `~/.local/bin`, without `sudo`. To pick a version or a directory, set these for `sh`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nicolasLuduena/envbro/main/install.sh | ENVBRO_VERSION=0.1.0 ENVBRO_INSTALL_DIR=~/bin sh
+curl -fsSL https://raw.githubusercontent.com/nicolasLuduena/envbro/main/install.sh | ENVBRO_VERSION=<version> ENVBRO_INSTALL_DIR=~/bin sh
 ```
 
 On any other platform, or to build it yourself, use Cargo:
