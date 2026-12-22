@@ -3,6 +3,7 @@
 //! At a terminal, the command gets a pseudo-terminal of its own, with envbro in between. Everywhere
 //! else its output goes through one pipe for stdout and one for stderr.
 
+use crate::core_dumps;
 use crate::escape::{escape, tell};
 use crate::mask::{Masker, Patterns};
 use anyhow::{Context, Result};
@@ -50,6 +51,7 @@ pub fn run(command: &[OsString], variables: &[(String, String)]) -> Result<u8> {
         .envs(variables.iter().map(|(key, value)| (key, value)))
         // Last, so that nothing stored can bring it back.
         .env_remove("ENVBRO_PASSPHRASE");
+    core_dumps::leave_as_before(&mut command);
 
     // Before the command starts, so that none is missed.
     let (read, write) = UnixStream::pair()?;
@@ -111,7 +113,7 @@ pub fn run(command: &[OsString], variables: &[(String, String)]) -> Result<u8> {
     }
 }
 
-fn is_ignored(signal: i32) -> bool {
+pub(crate) fn is_ignored(signal: i32) -> bool {
     // SAFETY: all zeros are valid for this struct, and without a new action this only reads.
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();

@@ -96,6 +96,14 @@ struct EntryRef {
     keys: Keys,
 }
 
+/// What is known after `vault.json` was replaced.
+enum Saved {
+    /// It stays that way, whatever happens.
+    ForGood,
+    /// After a power loss, the old one may be back, and needs the files that belong to it.
+    UntilPowerLoss(Error),
+}
+
 /// `vault.json` with the vault key.
 struct OpenedIndex {
     index: Index,
@@ -317,7 +325,9 @@ impl Vault {
             drop(lock);
             return self.unlock(passphrase);
         }
-        new.save(&Index::default(), new.sealed_keys.clone())?;
+        if let Saved::UntilPowerLoss(e) = new.save(&Index::default(), new.sealed_keys.clone())? {
+            return Err(e);
+        }
         info!("Created a new vault in {}", self.root.display());
         Ok(new)
     }
@@ -370,39 +380,27 @@ impl Vault {
             .with_context(|| format!("There is no vault in {}", self.root.display()))
     }
 
-    /// Replaces `vault.json` in one step. Needs the exclusive lock.
-    fn save(&self, file: &VaultFile) -> Result<()> {
+    /// Replaces `vault.json` in one step, or fails and leaves it as it was. Needs the exclusive lock.
+    fn save(&self, file: &VaultFile) -> Result<Saved> {
+        let path = self.root.join(VAULT_FILE);
         let tmp = self.root.join(VAULT_TMP_FILE);
+        let bytes = serde_json::to_vec_pretty(file)?;
         match fs::remove_file(&tmp) {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             removed => removed.context("Failed to remove the old vault.json.tmp")?,
         }
-        let written = write_new_file(&tmp, &serde_json::to_vec_pretty(file)?)
-            .and_then(|()| fs::rename(&tmp, self.root.join(VAULT_FILE)));
-        if written.is_err() {
-            // It may have a sealed key that the user will never hear of.
-            let _ = fs::remove_file(&tmp);
-        }
-        written
-            .and_then(|()| sync_dir(&self.root))
-            .context("Failed to write vault.json")
-    }
-
-    /// Turns a failure to save into a message if `vault.json` has these keys in spite of it: the user
-    /// has to know which passphrase works now.
-    fn settle(&self, saved: Result<()>, sealed_keys: &SealedKeys) -> Result<()> {
-        let Err(e) = saved else {
-            return Ok(());
+        let written = write_new_file(&tmp, &bytes)
+            .and_then(|()| fs::rename(&tmp, &path))
+            .and_then(|()| sync_dir(&self.root));
+        let Err(e) = written else {
+            return Ok(Saved::ForGood);
         };
-        match self.load_existing() {
-            Ok(LockedVault::Current(file)) if file.keys == *sealed_keys => {
-                // Not a log message, which `RUST_LOG` could hide.
-                tell(&format!(
-                    "Warning: the change is done, but a power loss could undo it now, so keep the \
-                     old passphrase and recovery key for a while: {e:#}"
-                ));
-                Ok(())
-            }
+        // If it is still there, it may have a sealed key that the user will never hear of.
+        let _ = fs::remove_file(&tmp);
+        let e = Error::from(e).context("Failed to write vault.json");
+        // Not by which step failed: over a network, a rename may fail and be done all the same.
+        match read_file(&path) {
+            Ok(now) if now == bytes => Ok(Saved::UntilPowerLoss(e)),
             _ => Err(e),
         }
     }
@@ -665,23 +663,26 @@ impl UnlockedVault {
     }
 
     /// From then on only this recovery key opens the vault, and the passphrase that it was unlocked
-    /// with, which has to be given again.
-    pub fn change_recovery_key(&self, passphrase: &SecretString, new: &RecoveryKey) -> Result<()> {
-        // Another form of the same, so that an older recovery key can't be put back next to it.
-        let passphrase = Secret::Passphrase(passphrase);
-        let passphrase = self.opened.seal_again(&self.key, passphrase)?;
+    /// with.
+    pub fn change_recovery_key(&self, new: &RecoveryKey) -> Result<()> {
         let recovery_key = SealedKey::seal(&self.key, Secret::RecoveryKey(new))?;
+        let passphrase = self.opened.clone();
         self.change_keys(SealedKeys::new(&self.key, passphrase, Some(recovery_key))?)
+    }
+
+    /// Whether the vault opened with this passphrase when it was unlocked.
+    pub fn has_passphrase(&self, passphrase: &SecretString) -> bool {
+        self.sealed_keys
+            .open(Secret::Passphrase(passphrase))
+            .is_ok()
     }
 
     fn change_keys(&self, sealed_keys: SealedKeys) -> Result<()> {
         let _lock = self.vault.lock_exclusive()?;
         let index = self.load_to_change_keys()?;
-        let saved = self.save(&index, sealed_keys.clone());
-        let is_certain = saved.is_ok();
-        self.vault.settle(saved, &sealed_keys)?;
-        if is_certain {
-            self.clean_up();
+        match self.save(&index, sealed_keys)? {
+            Saved::ForGood => self.clean_up(),
+            Saved::UntilPowerLoss(e) => warn_about_power_loss(&e),
         }
         Ok(())
     }
@@ -698,20 +699,19 @@ impl UnlockedVault {
         let index = self.load_to_change_keys()?;
         // An interrupted attempt may have left as much as the vault has.
         self.clean_up();
-        let changed = self.encrypt_again(index, &new);
-        let is_certain = changed.is_ok();
-        let changed = self.vault.settle(changed, &new.sealed_keys);
-        match changed {
-            Ok(()) if is_certain => new.clean_up(),
-            // If a power loss brings the old `vault.json` back, it needs the old files.
-            Ok(()) => {}
-            Err(_) => self.clean_up(),
+        match self.encrypt_again(index, &new) {
+            Ok(Saved::ForGood) => new.clean_up(),
+            Ok(Saved::UntilPowerLoss(e)) => warn_about_power_loss(&e),
+            Err(e) => {
+                self.clean_up();
+                return Err(e);
+            }
         }
-        changed
+        Ok(())
     }
 
     /// Needs the exclusive lock.
-    fn encrypt_again(&self, mut index: Index, new: &UnlockedVault) -> Result<()> {
+    fn encrypt_again(&self, mut index: Index, new: &UnlockedVault) -> Result<Saved> {
         for (project, env, entry) in index.named_entries() {
             let content = self.read_entry_to_encrypt(project, env, entry)?;
             entry.id = new.write_file(project, env, &entry.filename, &content)?;
@@ -794,10 +794,13 @@ impl UnlockedVault {
         } = self.load_index()?;
         // Before `change`, which may write a file.
         check_nothing_is_lost(entry, unread, &misnamed)?;
-        let result = change(&mut index).and_then(|()| self.save(&index, sealed_keys));
+        let saved = change(&mut index).and_then(|()| self.save(&index, sealed_keys));
+        if let Ok(Saved::UntilPowerLoss(e)) = saved {
+            return Err(e);
+        }
         // Also after a failure, which may be about a full disk.
         self.clean_up();
-        result
+        saved.map(|_| ())
     }
 
     /// Needs the exclusive lock.
@@ -922,7 +925,7 @@ impl UnlockedVault {
     }
 
     /// Needs the exclusive lock.
-    fn save(&self, index: &Index, sealed_keys: SealedKeys) -> Result<()> {
+    fn save(&self, index: &Index, sealed_keys: SealedKeys) -> Result<Saved> {
         self.vault.save(&VaultFile {
             version: FORMAT_VERSION,
             keys: sealed_keys,
@@ -1093,11 +1096,32 @@ fn create_private_dir(path: &Path) -> Result<()> {
         .with_context(|| format!("Failed to create {}", path.display()))
 }
 
-/// Makes new and renamed files in `dir` survive a power loss.
+/// The user has to know which passphrase works now. Not a log message, which `RUST_LOG` could hide.
+fn warn_about_power_loss(e: &Error) {
+    tell(&format!(
+        "Warning: the change is done, but a power loss could undo it now, so keep the old \
+         passphrase and recovery key for a while: {e:#}"
+    ));
+}
+
+/// Makes new and renamed files in `dir` survive a power loss, as far as the file system can do that.
+#[cfg(unix)]
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    File::open(dir)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = dir;
+    // How systems say that it can't. To fail then would be to fail always.
+    const UNSUPPORTED: [i32; 5] = [
+        libc::EINVAL,
+        libc::ENOSYS,
+        libc::ENOTSUP,
+        libc::EOPNOTSUPP,
+        libc::ENOTTY,
+    ];
+    match File::open(dir)?.sync_all() {
+        Err(e) if e.raw_os_error().is_some_and(|e| UNSUPPORTED.contains(&e)) => Ok(()),
+        synced => synced,
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_: &Path) -> std::io::Result<()> {
     Ok(())
 }

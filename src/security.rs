@@ -35,7 +35,7 @@ const SEALED_KEY_CONTEXT_V1: &[u8] = b"envbro vault key";
 const RECOVERY_CONTEXT: &[u8] = b"envbro vault key for the recovery key";
 const MARK_CONTEXT: &str = "envbro recovery key";
 
-const WRONG_PASSPHRASE: &str = "Wrong passphrase: it doesn't open this vault";
+pub const WRONG_PASSPHRASE: &str = "Wrong passphrase: it doesn't open this vault";
 const WRONG_RECOVERY_KEY: &str = "This recovery key doesn't open this vault";
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {
@@ -166,14 +166,6 @@ impl SealedKey {
         })
     }
 
-    /// As [`Self::seal`], but keeps what a newer envbro says about this one.
-    pub fn seal_again(&self, key: &VaultKey, secret: Secret<'_>) -> Result<Self> {
-        Ok(Self {
-            other: self.other.clone(),
-            ..Self::seal(key, secret)?
-        })
-    }
-
     /// Opens the sealed key of a version 1 vault, and seals it as newer vaults have it.
     pub fn upgrade_v1(&self, passphrase: &SecretString) -> Result<(VaultKey, Self)> {
         let secret = Secret::Passphrase(passphrase);
@@ -223,7 +215,11 @@ impl SealedKeys {
         passphrase: SealedKey,
         recovery_key: Option<SealedKey>,
     ) -> Result<Self> {
-        let mut all = Self(vec![passphrase]);
+        let mut all = Self(vec![SealedKey {
+            // Whatever it said, this one isn't of the recovery key.
+            recovery: None,
+            ..passphrase
+        }]);
         if let Some(recovery_key) = recovery_key {
             all.0.push(recovery_key);
             let mark = key.encrypt(&[], &all.mark(&all.0[1])?)?;

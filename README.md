@@ -248,7 +248,7 @@ envbro passphrase --new-key    # if the passphrase or the recovery key has leake
 
 That is not enough if somebody else may know the old passphrase. The vault's key is still the same, so whoever has opened the vault or a copy of it before could go on reading it.
 
-**`envbro passphrase --new-key`** also replaces the vault's key and encrypts everything again with the new one. The old recovery key stops working, and you get a new one. Commands that had the vault open fail and have to be started again. While it runs, the vault needs twice its space on the disk. If an environment can't be read, nothing is changed and the error names it.
+**`envbro passphrase --new-key`** also replaces the vault's key and encrypts everything again with the new one. The old recovery key stops working, and you get a new one. If only the recovery key has leaked, you can type the same passphrase again. Commands that had the vault open fail and have to be started again. While it runs, the vault needs twice its space on the disk. If an environment can't be read, nothing is changed and the error names it.
 
 It can't do anything about what is already out there:
 
@@ -268,11 +268,11 @@ envbro recovery-key    # create one, or replace it
 envbro recover         # set a new passphrase with it
 ```
 
-It is a code such as `23456-789CD-FHJKM-NPRTV-WXY23-45678-9YH3N`. envbro offers to create one when you create a vault at a terminal, and `envbro recovery-key` does it later. It is shown only once. Write it down or put it into a password manager, and not only on this machine. envbro saves it after you have typed its last group. Until then an old one goes on working. Clear the terminal afterwards if others can look at what it has printed.
+It is a code such as `23456-789CD-FHJKM-NPRTV-WXY23-45678-9YH3N`. envbro offers to create one when you create a vault at a terminal, and `envbro recovery-key` does it later. With `ENVBRO_PASSPHRASE` set, envbro doesn't offer it. It is shown only once. Write it down or put it into a password manager, and not only on this machine. envbro saves it after you have typed its last group. Until then an old one goes on working. Clear the terminal afterwards if others can look at what it has printed.
 
-You can type it in lower case, and with or without the dashes. Four of its characters are a checksum, so envbro can tell you if you have mistyped it. It isn't a passphrase: only `envbro recover` takes it.
+You can type it in lower case, and with any dashes and spaces or without them. Four of its characters are a checksum, so envbro can tell you if you have mistyped it. It isn't a passphrase: only `envbro recover` takes it.
 
-Whoever has the recovery key and the vault can read all secrets, as with the passphrase. If it has leaked, use `envbro passphrase --new-key`. Replacing it with `envbro recovery-key` isn't enough then, for the same reason as above.
+Whoever has the recovery key and the vault can read all secrets, as with the passphrase. If it has leaked, use `envbro passphrase --new-key`. Replacing it with `envbro recovery-key` is for when you have lost it. It isn't enough after a leak, for the same reason as above.
 
 These commands are for you and not for your agents. They only work at a terminal, where you type the passphrase or the recovery key. They don't use `ENVBRO_PASSPHRASE`, and your fingerprint isn't enough either. **An agent that knows the passphrase can still get around that** by starting them in a terminal of its own, so this doesn't stop one that means harm. An agent that only uses your [approval](#approve-with-your-fingerprint) knows neither.
 

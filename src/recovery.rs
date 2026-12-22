@@ -5,6 +5,7 @@
 
 use crate::security::random_bytes;
 use anyhow::{bail, Result};
+use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 use zeroize::Zeroizing;
 
 /// Nothing here looks like something else that is here, also in handwriting: there is no 0, 1, A, B,
@@ -45,11 +46,12 @@ impl RecoveryKey {
         Self(code)
     }
 
-    /// Takes it in lower case too, and with or without separators.
+    /// Takes it in lower case too, and with or without separators, also those that a document or a
+    /// web page makes of them.
     pub fn parse(typed: &str) -> Result<Self> {
         let mut code = Zeroizing::new(String::with_capacity(LEN));
         let mut is_valid = true;
-        for c in typed.chars().filter(|c| !matches!(c, '-' | ' ')) {
+        for c in typed.chars().filter(|c| !is_separator(*c)) {
             let c = c.to_ascii_uppercase();
             is_valid &= code.len() < LEN && value_of(c).is_some();
             if !is_valid {
@@ -59,8 +61,8 @@ impl RecoveryKey {
         }
         if !is_valid || code.len() != LEN || remainder(&code) != 1 {
             bail!(
-                "The recovery key is mistyped. It has {} groups of {GROUP_LEN} letters and digits. \
-                 Compare them and try again",
+                "The recovery key is mistyped. It has {} groups of {GROUP_LEN} letters and digits, \
+                 and never 0, 1, A, B, E, G, I, L, O, Q, S, U or Z. Compare them and try again",
                 LEN / GROUP_LEN
             );
         }
@@ -86,6 +88,13 @@ impl RecoveryKey {
     pub fn as_bytes(&self) -> &[u8] {
         self.0.as_bytes()
     }
+}
+
+/// Dashes, spaces and characters that nobody sees.
+fn is_separator(c: char) -> bool {
+    use GeneralCategory::{DashPunctuation, Format};
+    // The minus sign is a mathematical symbol.
+    c.is_whitespace() || c == '\u{2212}' || matches!(c.general_category(), DashPunctuation | Format)
 }
 
 fn value_of(c: char) -> Option<u32> {
@@ -114,7 +123,9 @@ mod tests {
             assert_eq!(shown.len(), 7 * 5 + 6);
             assert!(shown.ends_with(&format!("-{}", key.last_group())));
             let spaced = shown.replace('-', " ") + " ";
-            for typed in [&*shown, &shown.to_lowercase(), &*key.0, &spaced] {
+            let pasted = format!("\u{feff}\t{}\u{200b}\n", shown.replacen('-', "\u{2013}", 2));
+            let pasted = pasted.replacen('-', "\u{a0}", 1).replace('-', "\u{2212}");
+            for typed in [&*shown, &shown.to_lowercase(), &*key.0, &spaced, &pasted] {
                 assert_eq!(*RecoveryKey::parse(typed).unwrap().0, *key.0);
             }
         }
@@ -128,6 +139,18 @@ mod tests {
             "23456-789CD-FHJKM-NPRTV-WXY23-45678-9YH3N",
         ] {
             assert!(RecoveryKey::parse(valid).is_ok(), "{valid}");
+        }
+    }
+
+    /// What the user is told about a hidden answer.
+    #[test]
+    fn the_error_names_all_characters_that_never_occur() {
+        let error = RecoveryKey::parse("").err().unwrap().to_string();
+        let (_, named) = error.split_once("never ").unwrap();
+        let named = named.split_once(". ").unwrap().0;
+        for c in ('0'..='9').chain('A'..='Z') {
+            let is_named = named.split([' ', ',']).any(|word| word == c.to_string());
+            assert_eq!(is_named, value_of(c).is_none(), "{c}: {error}");
         }
     }
 

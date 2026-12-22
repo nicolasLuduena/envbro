@@ -2,13 +2,15 @@ use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use envbro::access::{OpenVault, Purpose};
 use envbro::commands;
+#[cfg(unix)]
+use envbro::core_dumps;
 use envbro::escape::tell;
 use envbro::info::InfoChange;
 use envbro::keeper;
 use envbro::name::{Key, Name, SecretName};
 use envbro::passphrase;
 use envbro::vault::Vault;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use std::env::VarError;
 use std::ffi::OsString;
 use std::io::IsTerminal;
@@ -162,22 +164,16 @@ enum Commands {
         /// the passphrase or the recovery key has leaked
         #[arg(long)]
         new_key: bool,
-        /// Refused, but without quoting them as clap would
-        #[arg(hide = true)]
-        typed_too_early: Vec<OsString>,
     },
     /// Sets a new passphrase with the recovery key, if you forgot the old one
     ///
     /// Only works at a terminal, and asks for the recovery key there.
-    Recover {
-        /// Refused, but without quoting them as clap would
-        #[arg(hide = true)]
-        typed_too_early: Vec<OsString>,
-    },
+    Recover,
     /// Creates a recovery key, or replaces it
     ///
     /// It opens the vault if you forget the passphrase, and is shown only once. Asks for the
-    /// passphrase, and only works at a terminal.
+    /// passphrase, and only works at a terminal. If the old one has leaked, use `envbro passphrase
+    /// --new-key` instead.
     RecoveryKey,
     /// The background process of `unlock`
     #[command(hide = true)]
@@ -210,7 +206,20 @@ fn main() -> Result<ExitCode> {
         .log_internal_errors(false)
         .init();
 
-    let cli = parse_args(std::env::args_os()).unwrap_or_else(|e| e.exit());
+    let args: Vec<_> = std::env::args_os().collect();
+    let cli = match parse_args(args.clone()) {
+        Ok(cli) => cli,
+        Err(e) => {
+            let command = secrets_command(&args).filter(|_| e.use_stderr());
+            let command = command.unwrap_or_else(|| e.exit());
+            passphrase::check_terminal()?;
+            bail!(
+                "Wrong arguments. Never type the passphrase or the recovery key as an argument: your \
+                 shell remembers it, and other programs can see it. envbro asks for it. For the \
+                 options, run `envbro help {command}`"
+            );
+        }
+    };
 
     // Before anything looks at the vault, which may not exist or be damaged.
     if let Commands::Help { command, skill } = cli.command {
@@ -230,24 +239,14 @@ fn main() -> Result<ExitCode> {
         Commands::Setup { undo } => return keeper::setup(undo).map(|()| ExitCode::SUCCESS),
         Commands::Lock => return keeper::lock().map(|()| ExitCode::SUCCESS),
         Commands::Keeper => return keeper::run_background().map(|()| ExitCode::SUCCESS),
-        Commands::RecoveryKey => passphrase::check_terminal()?,
-        Commands::Passphrase {
-            ref typed_too_early,
-            ..
-        }
-        | Commands::Recover {
-            ref typed_too_early,
-        } => {
-            passphrase::check_terminal()?;
-            if !typed_too_early.is_empty() {
-                bail!(
-                    "Don't type the passphrase or the recovery key as an argument: your shell \
-                     remembers it, and other programs can see it. envbro asks for it"
-                );
-            }
+        Commands::Passphrase { .. } | Commands::Recover | Commands::RecoveryKey => {
+            passphrase::check_terminal()?
         }
         _ => {}
     }
+    // Before there is a passphrase in memory.
+    #[cfg(unix)]
+    core_dumps::turn_off()?;
 
     let vault = Vault::from_env()?;
     if let Some(notice) = vault.old_vault_notice() {
@@ -381,9 +380,9 @@ fn main() -> Result<ExitCode> {
             || open(&vault, Purpose::Show(secret(&project, &env))),
         ),
         Commands::Unlock { reuse_approval } => keeper::unlock(&vault, reuse_approval),
-        Commands::Passphrase { new_key: false, .. } => passphrase::change(&vault),
-        Commands::Passphrase { new_key: true, .. } => passphrase::change_with_new_key(&vault),
-        Commands::Recover { .. } => passphrase::recover(&vault),
+        Commands::Passphrase { new_key: false } => passphrase::change(&vault),
+        Commands::Passphrase { new_key: true } => passphrase::change_with_new_key(&vault),
+        Commands::Recover => passphrase::recover(&vault),
         Commands::RecoveryKey => passphrase::new_recovery_key(&vault),
         Commands::Help { .. } | Commands::Setup { .. } | Commands::Lock | Commands::Keeper => {
             unreachable!("handled above")
@@ -414,6 +413,15 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Cli, clap::Err
     })
 }
 
+/// The command, if it asks for a passphrase or a recovery key that somebody may have typed as an
+/// argument instead. An error must not quote that, as clap's do.
+fn secrets_command(args: &[OsString]) -> Option<&str> {
+    let command = args.get(1)?.to_str()?;
+    ["passphrase", "recover", "recovery-key"]
+        .contains(&command)
+        .then_some(command)
+}
+
 fn secret(project: &Name, env: &Name) -> SecretName {
     SecretName {
         project: project.clone(),
@@ -442,9 +450,14 @@ fn open(vault: &Vault, purpose: Purpose) -> Result<OpenVault> {
             return Ok(OpenVault::InBackground(client));
         }
     }
-    Ok(OpenVault::Here(
-        vault.unlock(&read_passphrase(false)?)?.into(),
-    ))
+    let passphrase = read_passphrase(false)?;
+    let unlocked = vault
+        .unlock(&passphrase)
+        .map_err(|e| match has_passphrase() {
+            true => e,
+            false => passphrase::explain(e, vault, passphrase.expose_secret()),
+        })?;
+    Ok(OpenVault::Here(unlocked.into()))
 }
 
 fn open_if_exists(vault: &Vault, purpose: Purpose) -> Result<Option<OpenVault>> {
