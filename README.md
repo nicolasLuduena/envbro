@@ -1,4 +1,9 @@
-<h1 align="center">envbro</h1>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/nicolasLuduena/envbro/main/assets/logo-dark.svg">
+    <img src="https://raw.githubusercontent.com/nicolasLuduena/envbro/main/assets/logo-light.svg" alt="envbro" width="320">
+  </picture>
+</h1>
 
 <p align="center"><em>Drugs for your env files insecurities</em></p>
 
