@@ -29,9 +29,9 @@ One version number must always mean the same code, because an updater compares n
 
 No GitHub API call is needed. Both forms answer with redirects.
 
-To try unpublished files, serve them under the same paths and set `ENVBRO_RELEASES_URL`, which replaces `https://github.com/nicolasLuduena/envbro/releases` for both `install.sh` and `envbro update`.
-
 - Latest: `https://github.com/nicolasLuduena/envbro/releases/latest/download/<file>`
 - One version: `https://github.com/nicolasLuduena/envbro/releases/download/v<version>/<file>`
+
+To try unpublished files, serve them under the same paths and set `ENVBRO_RELEASES_URL`, which replaces `https://github.com/nicolasLuduena/envbro/releases` for both `install.sh` and `envbro update`.
 
 `https://github.com/nicolasLuduena/envbro/releases/latest` redirects to `.../releases/tag/v<version>`, which gives the latest version number. While there is no release at all, it redirects to `.../releases` instead, so only read a version from a URL that contains `/releases/tag/v`.
