@@ -39,13 +39,6 @@ const GRACE: Duration = Duration::from_secs(3);
 /// After the command has ended. More than a terminal can hold, but others may keep writing to it.
 const MAX_READS_AT_END: usize = 64;
 
-/// What `si_code` is for a signal that a process sent. The `libc` crate lacks them for macOS, so
-/// there they are from Apple's `sys/signal.h`.
-#[cfg(target_os = "macos")]
-const SENT_BY_PROCESS: [i32; 2] = [0x10001, 0x10002];
-#[cfg(not(target_os = "macos"))]
-const SENT_BY_PROCESS: [i32; 2] = [libc::SI_USER, libc::SI_QUEUE];
-
 /// Returns the exit code of the command, or 128 + N if signal N ended it, as shells do.
 pub fn run(command: &[OsString], variables: &[(String, String)]) -> Result<u8> {
     let (program, args) = command.split_first().context("No command to run")?;
@@ -102,7 +95,7 @@ pub fn run(command: &[OsString], variables: &[(String, String)]) -> Result<u8> {
         look_again = false;
         for signal in signals.pending() {
             look_again |= signal.si_signo == SIGCHLD && session.status.is_none();
-            session.receive(signal.si_signo, signal.si_code, had_ended);
+            session.receive(&signal, had_ended);
         }
         if session.has_stopped() {
             // Then the shell notices, and the person can use the terminal until `fg`. All of the job
@@ -125,6 +118,26 @@ fn is_ignored(signal: i32) -> bool {
         libc::sigaction(signal, std::ptr::null(), &mut action) == 0
             && action.sa_sigaction == libc::SIG_IGN
     }
+}
+
+/// Whether a terminal sent this signal because of Ctrl-C or Ctrl-\, and not a process.
+#[cfg(not(target_os = "macos"))]
+fn was_typed(info: &libc::siginfo_t) -> bool {
+    !matches!(info.si_code, libc::SI_USER | libc::SI_QUEUE)
+}
+
+/// The same for macOS, where `si_code` is 0 for both. The sender of what was typed is the program
+/// that shows the terminal, which runs in another session. If another program there sends a signal
+/// to a job in the foreground, that looks the same.
+#[cfg(target_os = "macos")]
+fn was_typed(info: &libc::siginfo_t) -> bool {
+    use rustix::process::getsid;
+    let in_foreground = File::open("/dev/tty")
+        .is_ok_and(|tty| rustix::termios::tcgetpgrp(tty).is_ok_and(|group| group == getpgrp()));
+    // It has no session any more if it has ended, as the `kill` command has. 0 is the kernel.
+    let from_outside = Pid::from_raw(info.si_pid)
+        .is_none_or(|sender| getsid(Some(sender)).is_ok_and(|session| Ok(session) != getsid(None)));
+    in_foreground && from_outside
 }
 
 /// Whether a person sees the output and types the input. Not for a job in the background, which
@@ -303,9 +316,9 @@ impl Session {
         Ok(())
     }
 
-    /// Handles a signal. `code` tells who sent it, and `had_ended` whether the command had ended
-    /// before.
-    fn receive(&mut self, signal: i32, code: i32, had_ended: bool) {
+    /// Handles a signal. `had_ended` tells whether the command had ended before.
+    fn receive(&mut self, info: &libc::siginfo_t, had_ended: bool) {
+        let signal = info.si_signo;
         let passed_on = match signal {
             SIGWINCH => {
                 self.copy_size();
@@ -332,9 +345,8 @@ impl Session {
         if matches!(signal, SIGHUP | SIGTERM) {
             self.ending = Some(signal);
         }
-        // A terminal sends the signals of Ctrl-C and Ctrl-\ to the command as well.
-        let from_process = SENT_BY_PROCESS.contains(&code);
-        if matches!(signal, SIGINT | SIGQUIT) && !self.own_terminal && !from_process {
+        // Then the command has it as well.
+        if matches!(signal, SIGINT | SIGQUIT) && !self.own_terminal && was_typed(info) {
             return;
         }
         self.kill(passed_on);

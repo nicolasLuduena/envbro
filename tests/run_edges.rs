@@ -70,6 +70,20 @@ fn a_signal_for_envbro_reaches_the_command() {
     assert_eq!(line, "ready\nbye\n");
 }
 
+/// Not only from a terminal, which would send these to the command as well.
+#[test]
+fn a_sigint_or_sigquit_for_envbro_alone_reaches_the_command() {
+    let sb = sandbox();
+    for name in ["-INT", "-QUIT"] {
+        let script = "trap 'exit 4' INT QUIT; echo ready; while :; do sleep 0.05; done";
+        let mut child = start(&sb, script);
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        output.read_line(&mut String::new()).unwrap();
+        signal(name, child.id());
+        assert_eq!(wait(&mut child).code(), Some(4), "{name}");
+    }
+}
+
 #[test]
 fn a_command_that_a_signal_ended_gives_the_code_a_shell_would() {
     let sb = sandbox();
