@@ -239,7 +239,8 @@ fn a_paused_reader_does_not_hold_up_the_other_output() {
 #[test]
 fn lost_output_is_no_success() {
     let sb = sandbox();
-    let script = "trap 'exit 0' TERM; while :; do echo something; done";
+    // Not a shell that prints itself: on macOS that would wait for the reader before it exits.
+    let script = "trap 'kill -KILL $!; exit 0' TERM; yes something & wait";
     let mut child = start(&sb, script);
     let output = child.stdout.as_mut().unwrap();
     output.read_exact(&mut [0; 9]).unwrap();
@@ -340,15 +341,17 @@ fn a_command_that_can_not_start_gives_the_code_a_shell_would() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[path = "support/unix_terminal.rs"]
+mod unix_terminal;
+
 mod at_a_terminal {
+    use super::unix_terminal::Terminal;
     use super::*;
     use std::fs::{self, File};
-    use support::terminal::Terminal;
 
     fn sh(sb: &Sandbox, script: &str) -> Terminal {
         let args = ["run", "web/dev", "--", "sh", "-c", script];
-        Terminal::start(sb, Some(PASS), &sb.vault(), &args)
+        Terminal::start(sb, &args, |_| ())
     }
 
     #[test]
@@ -368,7 +371,7 @@ mod at_a_terminal {
         let args = ["run", "web/dev", "--", "sh", "-c"];
         let script = "[ -t 0 ] && [ -t 1 ] && [ ! -t 2 ] && echo shown && echo logged $TOKEN >&2";
         let args = [&args[..], &[script]].concat();
-        let mut terminal = Terminal::start_with(&sb, Some(PASS), &sb.vault(), &args, |cmd| {
+        let mut terminal = Terminal::start(&sb, &args, |cmd| {
             cmd.stderr(File::create(&log).unwrap());
         });
         let (status, printed) = terminal.exit();
@@ -408,16 +411,17 @@ mod at_a_terminal {
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     }
 
+    /// Nobody can tell on macOS, where the terminal is gone with envbro.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_terminal_is_restored_after_a_signal() {
         let sb = sandbox();
         let mut terminal = sh(&sb, "echo ready; sleep 30");
         terminal.wait_for("ready");
-        let before = terminal.settings();
+        assert_ne!(terminal.settings(), terminal.before);
         signal("-TERM", terminal.child.id());
-        let (status, printed) = terminal.exit();
-        assert_eq!(status.code(), Some(143), "{printed:?}");
-        assert_eq!(terminal.settings(), before);
+        assert_eq!(terminal.wait().code(), Some(143), "{:?}", terminal.seen());
+        assert_eq!(terminal.settings(), terminal.before);
     }
 
     /// What a person types has to appear, even if it is how a value starts.
@@ -428,7 +432,7 @@ mod at_a_terminal {
         terminal.wait_for("ready\r\n");
         terminal.press("h");
         terminal.wait_for("h");
-        terminal.enter("unter2-canary");
+        terminal.press("unter2-canary\r");
         terminal.wait_for("got <***>");
         assert!(!terminal.exit().1.contains("hunter2-canary"));
     }
@@ -458,30 +462,24 @@ mod at_a_terminal {
         }
     }
 
-    /// The path of the terminal that this process has as its stdin.
-    fn terminal_of(terminal: &Terminal) -> std::path::PathBuf {
-        fs::read_link(format!("/proc/{}/fd/0", terminal.child.id())).unwrap()
-    }
-
     #[test]
     fn the_command_learns_about_a_new_size() {
         let sb = sandbox();
         let script = "trap 'stty size; exit' WINCH; echo ready; while :; do sleep 0.05; done";
         let mut terminal = sh(&sb, script);
         terminal.wait_for("ready");
-        let stty = Command::new("stty")
-            .arg("-F")
-            .arg(terminal_of(&terminal))
-            .args(["rows", "44", "cols", "144"])
-            .status();
-        assert!(stty.unwrap().success());
+        terminal.resize(44, 144);
         terminal.wait_for("44 144");
     }
 
     /// The outer envbro is only there for its terminal, which the shell can use as its own.
     fn inside(sb: &Sandbox, script: &str) -> Terminal {
-        let args = ["run", "web/dev", "--", "sh", "-c", script, BIN, PASS];
-        let mut terminal = Terminal::start(sb, Some(PASS), &sb.vault(), &args);
+        inside_shell(sb, "-c", script)
+    }
+
+    fn inside_shell(sb: &Sandbox, flags: &str, script: &str) -> Terminal {
+        let args = ["run", "web/dev", "--", "sh", flags, script, BIN, PASS];
+        let mut terminal = Terminal::start(sb, &args, |_| ());
         terminal.wait_for("ready");
         terminal
     }
@@ -523,6 +521,19 @@ mod at_a_terminal {
         println!("got {}.", COUNT.load(Ordering::SeqCst));
     }
 
+    /// Such as from `xargs -o`, or a git hook that has to ask something. Nobody types here.
+    #[test]
+    fn stdin_can_be_the_device_for_any_terminal() {
+        let sb = sandbox();
+        let script = "echo ready; export ENVBRO_PASSPHRASE=\"$1\"; \
+                      \"$0\" run web/dev -- sh -c '[ -t 1 ] && echo one; sleep 1; echo two; exit 6' \
+                      </dev/tty; echo code $?";
+        let mut terminal = inside(&sb, script);
+        terminal.wait_for("two");
+        terminal.wait_for("code 6");
+        assert!(terminal.seen().contains("one"), "{:?}", terminal.seen());
+    }
+
     /// The terminal sends it to both.
     #[test]
     fn ctrl_c_reaches_a_command_with_pipes_once() {
@@ -543,19 +554,19 @@ mod at_a_terminal {
     #[test]
     fn a_shell_around_envbro_stops_with_the_command() {
         let sb = sandbox();
-        let script = "echo ready; set -m; export ENVBRO_PASSPHRASE=\"$1\"; \
+        // Interactive, because otherwise the shell of macOS doesn't care about stopped jobs.
+        let script = "echo ready; export ENVBRO_PASSPHRASE=\"$1\"; \
                       sh -c '\"$0\" run web/dev -- sh -c \"kill -STOP \\$\\$; echo resumed\"; \
                       echo after' \"$0\"; echo stopped; fg; echo end";
-        let mut terminal = inside(&sb, script);
-        terminal.wait_for("stopped");
-        terminal.wait_for("end");
-        let printed = terminal.seen();
-        let at = |text| {
-            printed
-                .find(text)
-                .unwrap_or_else(|| panic!("{text}: {printed:?}"))
+        let (_, printed) = inside_shell(&sb, "-ic", script).exit();
+        // Whole lines, because the shell also prints the command.
+        let at = |line| {
+            let found = printed.find(&format!("\n{line}\r"));
+            found.unwrap_or_else(|| panic!("{line}: {printed:?}"))
         };
-        assert!(at("stopped") < at("resumed") && at("resumed") < at("after"));
+        assert!(
+            at("stopped") < at("resumed") && at("resumed") < at("after") && at("after") < at("end")
+        );
     }
 
     #[test]
@@ -575,21 +586,20 @@ mod at_a_terminal {
     fn envbro_stops_and_goes_on_with_the_command() {
         let sb = sandbox();
         let mut terminal = sh(&sb, "echo ready; kill -STOP $$; echo resumed; exit 6");
-        let before = terminal.settings();
         terminal.wait_for("ready");
-        let stat = format!("/proc/{}/stat", terminal.child.id());
+        let pid = terminal.child.id().to_string();
         let started = Instant::now();
-        while !fs::read_to_string(&stat).unwrap().contains(") T ") {
+        loop {
+            let ps = Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid])
+                .output();
+            if ps.unwrap().stdout.starts_with(b"T") {
+                break;
+            }
             assert!(started.elapsed() < Duration::from_secs(20), "didn't stop");
             thread::sleep(Duration::from_millis(20));
         }
-        let settings = Command::new("stty")
-            .arg("-F")
-            .arg(terminal_of(&terminal))
-            .arg("-g")
-            .output();
-        let settings = String::from_utf8(settings.unwrap().stdout).unwrap();
-        assert_eq!(settings, before);
+        assert_eq!(terminal.settings(), terminal.before);
         signal("-CONT", terminal.child.id());
         terminal.wait_for("resumed");
         assert_eq!(terminal.exit().0.code(), Some(6));
