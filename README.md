@@ -58,11 +58,11 @@ Values are shown as `***` in the command's output, also with the quotes that `pr
 * the start of a value at a terminal, if the output pauses in the middle of it. Then up to 3 characters appear, but at most a quarter of the value,
 * what the command writes to files or sends over the network.
 
-Other text that is the same as a value is masked too.
+Other text that is the same as a value is masked too. If a value has quotes or control characters, so is text that is the same as a piece of 8 or more characters between them.
 
 At a terminal, the command gets a terminal of its own, so colors and interactive commands work. If its output or its input is redirected, it gets pipes, and stdout and stderr stay separate. `run` doesn't work on Windows yet.
 
-With pipes, envbro waits until processes that the command left in the background have closed them too, as `| cat` would. A signal such as Ctrl-C ends that. With a terminal of its own, a command can't be suspended with Ctrl-Z. If it stops itself, envbro stops too, and `fg` continues both.
+With pipes, envbro waits until processes that the command left in the background have closed them too, as `| cat` would. A signal such as Ctrl-C ends that. If the signal also ended the command, those processes have 3 seconds to finish. If nobody reads the last output for a second after that, envbro drops it and exits with 128 + N. With a terminal of its own, a command can't be suspended with Ctrl-Z. If it stops itself, envbro stops too, and `fg` continues both.
 
 ### Add a Key
 
@@ -162,7 +162,7 @@ To move a vault to another machine, copy the whole folder.
 
 ### Vaults From Older Versions
 
-Vaults whose names weren't encrypted yet are upgraded the first time you unlock them. Older versions of envbro can't open them after that. If a file in the vault can't be read at that moment, envbro leaves the vault as it is, and only commands that read it work until the file can be read again.
+Vaults whose names weren't encrypted yet are upgraded the first time you unlock them. Older versions of envbro can't open them after that. If a file in the vault can't be read at that moment, envbro leaves the vault as it is, and only commands that read it work until the file can be read again. `envbro rm --force` for that environment gives it up.
 
 In those vaults an environment could be any text. `find` and `describe` tell you if they can't read the keys of one because it has a line that isn't `KEY=value`. To fix it, write the file with `envbro set`, correct it and register it again.
 

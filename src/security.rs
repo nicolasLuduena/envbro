@@ -18,7 +18,10 @@ const NONCE_LEN: usize = 12;
 const MAX_MEMORY_KIB: u32 = 1024 * 1024;
 const MAX_ITERATIONS: u32 = 64;
 const MAX_PARALLELISM: u32 = 64;
-/// Each one is an Argon2 run for a wrong passphrase.
+const MAX_COST: u64 = MAX_MEMORY_KIB as u64 * MAX_ITERATIONS as u64;
+const UNREASONABLE_COST: &str =
+    "The vault asks for an unreasonable Argon2 cost, so it may have been tampered with";
+/// Each one is an Argon2 run for a wrong passphrase. Together they may cost as much as one.
 const MAX_SEALED_KEYS: usize = 8;
 const SEALED_KEY_CONTEXT: &[u8] = b"envbro vault key, version 2";
 /// In a version 1 vault anybody can change the names. With a context of its own, the key of a
@@ -98,6 +101,12 @@ struct Argon2Cost {
     parallelism: u32,
 }
 
+impl Argon2Cost {
+    fn total(&self) -> u64 {
+        u64::from(self.memory_kib) * u64::from(self.iterations)
+    }
+}
+
 impl SealedKey {
     pub fn seal(key: &VaultKey, passphrase: &SecretString) -> Result<Self> {
         let argon2id = Argon2Cost {
@@ -120,6 +129,10 @@ impl SealedKey {
     pub fn open_any(sealed: &[Self], passphrase: &SecretString) -> Result<VaultKey> {
         if sealed.len() > MAX_SEALED_KEYS {
             bail!("The vault has too many sealed keys, so it may have been tampered with");
+        }
+        let costs = sealed.iter().map(|sealed| sealed.argon2id.total());
+        if costs.fold(0, u64::saturating_add) > MAX_COST {
+            bail!(UNREASONABLE_COST);
         }
         for sealed in sealed {
             let sealing_key = derive_key(passphrase, &sealed.salt, &sealed.argon2id)?;
@@ -162,7 +175,7 @@ fn derive_key(passphrase: &SecretString, salt: &[u8], cost: &Argon2Cost) -> Resu
         || cost.iterations > MAX_ITERATIONS
         || cost.parallelism > MAX_PARALLELISM
     {
-        bail!("The vault asks for an unreasonable Argon2 cost, so it may have been tampered with");
+        bail!(UNREASONABLE_COST);
     }
     let params = Params::new(cost.memory_kib, cost.iterations, cost.parallelism, Some(32))
         .map_err(|e| anyhow!("Invalid Argon2 parameters: {e}"))?;
@@ -212,5 +225,15 @@ mod tests {
         assert!(sealed.upgrade_v1(&right).is_err());
         assert!(SealedKey::open_any(from_ref(&sealed), &"i'm batmam".into()).is_err());
         assert!(SealedKey::open_any(&vec![sealed; 9], &right).is_err());
+    }
+
+    #[test]
+    fn several_sealed_keys_may_not_cost_more_than_one() {
+        let pass = SecretString::from("x");
+        let mut sealed = SealedKey::seal(&VaultKey::generate(), &pass).unwrap();
+        sealed.argon2id.memory_kib = MAX_MEMORY_KIB;
+        sealed.argon2id.iterations = MAX_ITERATIONS / 2;
+        let error = SealedKey::open_any(&vec![sealed; 3], &pass).err().unwrap();
+        assert!(error.to_string().contains("Argon2 cost"), "{error}");
     }
 }

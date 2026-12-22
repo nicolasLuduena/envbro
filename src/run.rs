@@ -11,7 +11,8 @@ use rustix::fs::{Mode, OFlags};
 use rustix::io::{Errno, FdFlags};
 use rustix::pipe::PIPE_BUF;
 use rustix::process::{
-    getpgrp, getpid, kill_process, kill_process_group, waitid, Pid, Signal, WaitId, WaitIdOptions,
+    getpgrp, kill_current_process_group, kill_process, kill_process_group, waitid, Pid, Signal,
+    WaitId, WaitIdOptions,
 };
 use rustix::pty::OpenptFlags;
 use rustix::termios::{OptionalActions, Termios};
@@ -26,17 +27,15 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// How long the output may stop in the middle of a word before a person sees the start of it.
-const PEEK_AFTER: Timespec = Timespec {
-    tv_sec: 0,
-    tv_nsec: 50_000_000,
-};
+const PEEK_AFTER: Duration = Duration::from_millis(50);
 /// How long the last output may wait for its reader once a signal has asked envbro to end.
-const GIVE_UP_AFTER: Timespec = Timespec {
-    tv_sec: 1,
-    tv_nsec: 0,
-};
+const GIVE_UP_AFTER: Duration = Duration::from_secs(1);
+/// How long what the command left in the background may go on printing after such a signal. The
+/// command may have told it to end, too.
+const GRACE: Duration = Duration::from_secs(3);
 /// After the command has ended. More than a terminal can hold, but others may keep writing to it.
 const MAX_READS_AT_END: usize = 64;
 
@@ -87,9 +86,10 @@ pub fn run(command: &[OsString], variables: &[(String, String)]) -> Result<u8> {
             session.receive(signal.si_signo, signal.si_code)?;
         }
         if session.has_stopped() {
-            // Then the shell notices, and the person can use the terminal until `fg`.
+            // Then the shell notices, and the person can use the terminal until `fg`. All of the job
+            // has to stop for that, such as a script that waits for envbro.
             drop(raw.take());
-            kill_process(getpid(), Signal::STOP)?;
+            kill_current_process_group(Signal::STOP)?;
             raw = Some(RawMode::start()?);
             session.go_on();
         }
@@ -130,10 +130,12 @@ struct Session {
     keyboard: Option<Keyboard>,
     /// Whether the command is stopped, and envbro has yet to stop too.
     stopped: bool,
-    /// Whether a signal has asked envbro to end.
-    ending: bool,
-    /// The exit code if a signal ended envbro after the command had ended.
-    interrupted: Option<u8>,
+    /// The signal that has asked envbro to end.
+    ending: Option<i32>,
+    /// Until when others may print after the command has ended, if such a signal has arrived.
+    deadline: Option<Instant>,
+    /// Whether that signal, and not the command, decides on the exit code.
+    interrupted: bool,
 }
 
 /// What there is to do.
@@ -163,8 +165,9 @@ impl Session {
             own_terminal: false,
             keyboard: None,
             stopped: false,
-            ending: false,
-            interrupted: None,
+            ending: None,
+            deadline: None,
+            interrupted: false,
         })
     }
 
@@ -207,8 +210,9 @@ impl Session {
                 ended: false,
             }),
             stopped: false,
-            ending: false,
-            interrupted: None,
+            ending: None,
+            deadline: None,
+            interrupted: false,
         })
     }
 
@@ -240,23 +244,31 @@ impl Session {
             _ => {}
         }
 
-        let giving_up = self.status.is_some() && self.is_ending();
         let peek = self.own_terminal && self.outputs.iter().any(|o| o.peek);
+        let ended = self.outputs.iter().all(|o| o.source.is_none());
+        let giving_up = ended && self.status.is_some() && self.ending.is_some();
         let timeout = if giving_up {
-            Some(&GIVE_UP_AFTER)
+            Some(GIVE_UP_AFTER)
+        } else if let Some(deadline) = self.deadline {
+            Some(deadline.saturating_duration_since(Instant::now()))
         } else {
-            peek.then_some(&PEEK_AFTER)
+            peek.then_some(PEEK_AFTER)
         };
-        let count = match poll(&mut fds, timeout) {
+        let timeout = timeout.map(Timespec::try_from).transpose()?;
+        let count = match poll(&mut fds, timeout.as_ref()) {
             Err(Errno::INTR) => return Ok(()),
             count => count?,
         };
         let ready: Vec<bool> = fds.iter().map(|fd| !fd.revents().is_empty()).collect();
         if count == 0 {
             if giving_up {
+                // Exit code 0 would mean that all of it is there.
+                self.interrupted = true;
                 self.outputs.iter_mut().for_each(Output::give_up);
             }
-            self.outputs.iter_mut().for_each(Output::peek);
+            if self.own_terminal {
+                self.outputs.iter_mut().for_each(Output::peek);
+            }
         }
         for (event, _) in events.iter().zip(ready).filter(|(_, ready)| *ready) {
             match event {
@@ -285,14 +297,16 @@ impl Session {
             SIGTERM => Signal::TERM,
             _ => return Ok(()),
         };
-        // Commands often go on after a Ctrl-C.
-        self.ending |= matches!(signal, SIGHUP | SIGTERM);
         // Once it was waited for, another process may have its id.
         self.update_status()?;
         if self.status.is_some() {
-            self.ending = true;
-            self.interrupted = u8::try_from(128 + signal).ok();
+            self.ending = Some(signal);
+            self.interrupted = true;
             return Ok(());
+        }
+        // Commands often go on after a Ctrl-C.
+        if matches!(signal, SIGHUP | SIGTERM) {
+            self.ending = Some(signal);
         }
         // A terminal sends the signals of Ctrl-C and Ctrl-\ to the command as well.
         let from_process = matches!(code, libc::SI_USER | libc::SI_QUEUE);
@@ -344,15 +358,16 @@ impl Session {
         self.kill(Signal::CONT);
     }
 
-    /// Whether a signal keeps envbro from waiting for others once the command has ended.
-    fn is_ending(&self) -> bool {
-        let signal = self.status.and_then(|status| status.signal());
-        self.ending || matches!(signal, Some(SIGINT | SIGQUIT))
-    }
-
     fn update_status(&mut self) -> Result<()> {
         if self.status.is_none() {
             self.status = self.child.try_wait()?;
+            let signal = self.status.and_then(|status| status.signal());
+            if let Some(signal @ (SIGINT | SIGQUIT)) = signal {
+                self.ending = Some(signal);
+            }
+            if self.status.is_some() && self.ending.is_some() {
+                self.deadline = Some(Instant::now() + GRACE);
+            }
         }
         Ok(())
     }
@@ -365,7 +380,8 @@ impl Session {
         };
         // Processes in the background may still use its output. With pipes, envbro waits for them,
         // as `| cat` would. A terminal doesn't.
-        if self.own_terminal || self.is_ending() {
+        let too_late = self.deadline.is_some_and(|d| d <= Instant::now());
+        if self.own_terminal || self.interrupted || too_late {
             for output in &mut self.outputs {
                 let _ = (0..MAX_READS_AT_END).try_for_each(|_| output.read().then_some(()));
                 output.end();
@@ -375,9 +391,10 @@ impl Session {
         if !self.outputs.iter().all(passed_on) {
             return Ok(None);
         }
-        let code = status.code().or(status.signal().map(|signal| 128 + signal));
-        let code = code.and_then(|code| u8::try_from(code).ok()).unwrap_or(1);
-        Ok(Some(self.interrupted.unwrap_or(code)))
+        let interrupted = self.ending.filter(|_| self.interrupted);
+        let signal = interrupted.or(status.signal());
+        let code = signal.map(|signal| 128 + signal).or(status.code());
+        Ok(Some(code.and_then(|c| u8::try_from(c).ok()).unwrap_or(1)))
     }
 }
 
@@ -441,8 +458,13 @@ impl Output {
         }
     }
 
-    /// Only for when the reader is ready. A pipe then takes this many bytes without blocking.
+    /// If the reader is ready, a pipe takes this many bytes without blocking.
     fn write(&mut self) {
+        // The other output may lead to the same pipe, and may just have filled it.
+        let mut reader = [PollFd::new(&self.reader, PollFlags::OUT)];
+        if !matches!(poll(&mut reader, Some(&Timespec::default())), Ok(1)) {
+            return;
+        }
         let (piece, _) = self.pending.as_slices();
         match rustix::io::write(self.reader, &piece[..piece.len().min(PIPE_BUF)]) {
             Ok(n) => drop(self.pending.drain(..n)),

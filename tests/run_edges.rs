@@ -164,17 +164,91 @@ fn a_signal_that_was_ignored_stays_ignored() {
     assert!(wait(&mut child).success());
 }
 
-/// `envbro run web/dev -- yes | less`
+/// `envbro run web/dev -- yes | less`, also with `2>&1`
 #[test]
 fn a_signal_works_while_the_reader_pauses() {
     let sb = sandbox();
-    let mut child = start(&sb, "exec yes");
-    let mut some = [0; 2];
+    for script in ["exec yes", "yes & yes >&2; wait"] {
+        let (mut ours, theirs) = std::io::pipe().unwrap();
+        let mut child = Command::new(BIN)
+            .args(["run", "web/dev", "--", "sh", "-c", script])
+            .envs(sb.envs(PASS))
+            .stdout(theirs.try_clone().unwrap())
+            .stderr(theirs)
+            .spawn()
+            .unwrap();
+        // The pipe is full each time, and then has room for one page.
+        for _ in 0..3 {
+            ours.read_exact(&mut [0; 4096]).unwrap();
+            assert!(still_runs(&mut child));
+        }
+        signal("-TERM", child.id());
+        assert_eq!(wait(&mut child).code(), Some(143), "{script}");
+    }
+}
+
+/// A pipe with room for a little may not take a long piece at once.
+#[test]
+fn a_paused_reader_does_not_hold_up_the_other_output() {
+    let sb = sandbox();
+    let mut child = Command::new(BIN)
+        .args(["run", "web/dev", "--", "sh", "-c"])
+        .arg("yes & read -r _; echo note >&2; wait")
+        .envs(sb.envs(PASS))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    stdout.read_exact(&mut [0; 4096]).unwrap();
+    assert!(still_runs(&mut child));
+    // Now it is full, and this makes room.
+    stdout.read_exact(&mut [0; 4096]).unwrap();
+    assert!(still_runs(&mut child));
+
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let (sender, note) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut line = String::new();
+        stderr.read_line(&mut line).unwrap();
+        let _ = sender.send(line);
+    });
+    drop(child.stdin.take());
+    let note = note.recv_timeout(Duration::from_secs(20));
+    signal("-TERM", child.id());
+    wait(&mut child);
+    assert_eq!(note.as_deref(), Ok("note\n"));
+}
+
+/// Exit code 0 would mean that all of the output is there.
+#[test]
+fn lost_output_is_no_success() {
+    let sb = sandbox();
+    let script = "trap 'exit 0' TERM; while :; do echo something; done";
+    let mut child = start(&sb, script);
     let output = child.stdout.as_mut().unwrap();
-    output.read_exact(&mut some).unwrap();
+    output.read_exact(&mut [0; 9]).unwrap();
     assert!(still_runs(&mut child));
     signal("-TERM", child.id());
     assert_eq!(wait(&mut child).code(), Some(143));
+}
+
+/// A command may end before the processes that it told to end.
+#[test]
+fn a_shutdown_in_the_background_has_time_to_finish() {
+    let sb = sandbox();
+    let script = "trap 'kill $!; exit 5' TERM; \
+                  (trap 'sleep 1; echo saved; exit' TERM; \
+                  echo ready; while :; do sleep 0.05; done) & wait";
+    let mut child = start(&sb, script);
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut text = String::new();
+    output.read_line(&mut text).unwrap();
+    signal("-TERM", child.id());
+    output.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "ready\nsaved\n");
+    assert_eq!(wait(&mut child).code(), Some(5));
 }
 
 /// Such as the pipe of a parent that runs an event loop.
@@ -367,17 +441,62 @@ mod at_a_terminal {
     const COUNT: &str = "trap \"n=x\\$n\" INT; : > ../started; echo ready; \
                          i=0; while [ $i -lt 30 ]; do sleep 0.05; i=$((i+1)); done; echo got $n.";
 
+    const HELPER: &str = "at_a_terminal::counts_interrupts";
+
+    /// Not a test, but a command for one. A shell can't count signals that come close together.
+    #[test]
+    fn counts_interrupts() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        if std::env::var_os("COUNT_INTERRUPTS").is_none() {
+            return;
+        }
+        let count = || {
+            COUNT.fetch_add(1, Ordering::SeqCst);
+        };
+        // SAFETY: an atomic addition is allowed in a signal handler.
+        unsafe { signal_hook::low_level::register(2, count) }.unwrap();
+        println!("counting");
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        println!("got {}.", COUNT.load(Ordering::SeqCst));
+    }
+
     /// The terminal sends it to both.
     #[test]
     fn ctrl_c_reaches_a_command_with_pipes_once() {
         let sb = sandbox();
+        let helper = std::env::current_exe().unwrap();
         let script = format!(
-            "trap : INT; export ENVBRO_PASSPHRASE=\"$1\"; \
-             \"$0\" run web/dev -- sh -c '{COUNT}' | (trap '' INT; cat)"
+            "trap : INT; echo ready; export COUNT_INTERRUPTS=1 ENVBRO_PASSPHRASE=\"$1\"; \
+             \"$0\" run web/dev -- '{}' --exact {HELPER} --nocapture | (trap '' INT; cat)",
+            helper.display()
         );
         let mut terminal = inside(&sb, &script);
+        terminal.wait_for("counting");
         terminal.press("\x03");
-        terminal.wait_for("got x.");
+        terminal.wait_for("got 1.");
+    }
+
+    /// A shell that waits for envbro is part of the same job.
+    #[test]
+    fn a_shell_around_envbro_stops_with_the_command() {
+        let sb = sandbox();
+        let script = "echo ready; set -m; export ENVBRO_PASSPHRASE=\"$1\"; \
+                      sh -c '\"$0\" run web/dev -- sh -c \"kill -STOP \\$\\$; echo resumed\"; \
+                      echo after' \"$0\"; echo stopped; fg; echo end";
+        let mut terminal = inside(&sb, script);
+        terminal.wait_for("stopped");
+        terminal.wait_for("end");
+        let printed = terminal.seen();
+        let at = |text| {
+            printed
+                .find(text)
+                .unwrap_or_else(|| panic!("{text}: {printed:?}"))
+        };
+        assert!(at("stopped") < at("resumed") && at("resumed") < at("after"));
     }
 
     #[test]

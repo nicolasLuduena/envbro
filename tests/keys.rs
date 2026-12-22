@@ -156,6 +156,17 @@ fn a_line_that_may_be_the_end_of_a_value_is_not_printed() {
     }
 }
 
+/// An agent shouldn't have to open the file to learn the name.
+#[test]
+fn an_empty_key_is_named_as_any_other() {
+    let sb = Sandbox::new();
+    let path = sb.source("DEBUG=\nKEY=\nAPI_KEY=\nTOKEN_12=\nMAX2=\napi_keys=\n");
+    let out = sb.run(PASS, &["register", "web", "dev", "--path", &path]);
+    assert!(!out.status.success(), "{out:?}");
+    let expected = "for: DEBUG, KEY, API_KEY, TOKEN_12, MAX2, api_keys.";
+    assert!(text(&out).contains(expected), "{out:?}");
+}
+
 #[test]
 fn keys_added_to_one_secret_at_once_are_all_kept() {
     let sb = Sandbox::new();
@@ -231,6 +242,21 @@ mod at_a_terminal {
         assert_eq!(field(&key, "description"), Some(suggested));
         let out = sb.run(PASS, &["find", "KEY"]);
         assert!(text(&out).contains("cafe\u{301}"), "{out:?}");
+    }
+
+    #[test]
+    fn a_suggestion_that_is_changed_keeps_its_other_characters() {
+        let sb = Sandbox::new();
+        let suggested = "for \u{1f469}\u{200d}\u{1f4bb}";
+        sb.add("web/dev", "KEY", "x", &["--description", suggested]);
+        let args = ["describe", "web/dev", "KEY"];
+        let mut terminal = Terminal::start(&sb, Some(PASS), &sb.vault(), &args);
+        assert!(terminal.waits());
+        terminal.enter(" and others");
+        assert!(terminal.exit().0.success());
+        let key = sb.found("web/dev", "KEY");
+        let expected = format!("{suggested} and others");
+        assert_eq!(field(&key, "description"), Some(&*expected));
     }
 
     #[test]

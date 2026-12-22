@@ -1,4 +1,4 @@
-use crate::escape::{escape, escape_json, escape_lines, tell};
+use crate::escape::{escape, escape_json, escape_lines, tell, unescape};
 use crate::info::{InfoChange, KeyInfo};
 use crate::name::Key;
 use crate::vault::{EnvFile, Expect, Keys, LostEntry, StoredEntry, UnlockedVault};
@@ -339,9 +339,16 @@ pub fn find(args: FindArgs<'_>, vault: Option<&UnlockedVault>) -> Result<()> {
 fn check_readable(vault: &UnlockedVault, project: &str, env: &str) -> Result<()> {
     let secret = format!("{}/{}", escape(project), escape(env));
     let unknown = || format!("The keys of {secret} are unknown");
-    let file = get_existing(vault, project, env)
-        .with_context(unknown)?
-        .file;
+    let file = match get_existing(vault, project, env) {
+        Err(e) if e.is::<LostEntry>() => {
+            return Err(e.context(format!(
+                "{}. Restore its file from a copy of the vault, register it again with --force, or \
+                 remove it with `envbro rm --force`",
+                unknown()
+            )))
+        }
+        stored => stored.with_context(unknown)?.file,
+    };
     file.variables().map(|_| ()).with_context(|| {
         format!(
             "{}. To fix that, write its env file with `envbro set`, correct it and register it \
@@ -580,11 +587,9 @@ fn check_description(key: &Key, change: &InfoChange, old: Option<&KeyInfo>) -> R
 
 /// The person can take the suggestion as it is or change it.
 fn ask_description(key: &Key, suggested: &str) -> Result<String> {
-    // Shown with some characters escaped, but that is no change to store.
-    let shown = escape(suggested);
     let description: String = Input::with_theme(&ColorfulTheme::default())
         .with_prompt(format!("What is {key} for?"))
-        .with_initial_text(&shown)
+        .with_initial_text(escape(suggested))
         .validate_with(|text: &String| {
             if text.trim().is_empty() {
                 return Err("Say what the key is for, so that it can be found");
@@ -592,11 +597,8 @@ fn ask_description(key: &Key, suggested: &str) -> Result<String> {
             Ok(())
         })
         .interact_text()?;
-    Ok(if description == shown {
-        suggested.to_owned()
-    } else {
-        description
-    })
+    // The person didn't escape them.
+    Ok(unescape(&description, suggested))
 }
 
 /// Asks for the value, or takes what is piped in, up to a line break at the end.

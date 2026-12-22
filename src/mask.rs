@@ -1,10 +1,13 @@
 //! Hides secret values in what a command prints.
 
+use crate::escape::escaped;
 use std::sync::Arc;
 
 const MASK: &[u8] = b"***";
 /// Shorter values are part of too many words, numbers and escape codes to be hidden everywhere.
 const MIN_LEN: usize = 4;
+/// Pieces of a value that were split by quotes. Longer, because they hide other text more easily.
+const MIN_PIECE_LEN: usize = 8;
 /// How many bytes of what may become a value [`Masker::peek`] shows.
 const MAX_PEEK: usize = 3;
 
@@ -25,21 +28,26 @@ impl Patterns {
     pub fn new<'a>(values: impl IntoIterator<Item = &'a str>) -> Self {
         let mut found = vec![];
         for value in values {
-            // At the start, a line break would hold back the end of every line.
-            let value = value.trim_start_matches(['\r', '\n']);
             if value.trim().is_empty() {
                 continue;
             }
+            found.extend([true, false].map(|unicode| quoted(value, unicode)));
+            // At the start, a line break would hold back the end of every line.
+            let value = value.trim_start_matches(['\r', '\n']);
             // A terminal ends lines with CRLF, whatever the command wrote.
             let unix = value.replace("\r\n", "\n");
             found.extend([value.to_owned(), unix.replace('\n', "\r\n"), unix]);
-            found.extend([true, false].map(|unicode| quoted(value, unicode)));
             // Commands print lines one by one, indented or with line numbers.
-            let lines = value.lines();
+            let lines = value.lines().map(str::trim);
+            found.extend(lines.filter(|l| l.len() >= MIN_LEN).map(str::to_owned));
             // In case the value is quoted in yet another way.
-            let pieces = value.split(|c: char| c == '\'' || c.is_control() || !c.is_ascii());
-            let parts = lines.chain(pieces).map(str::trim);
-            found.extend(parts.filter(|p| p.len() >= MIN_LEN).map(str::to_owned));
+            let pieces = value.split(|c| c == '\'' || escaped(c).is_some());
+            let pieces = pieces.map(str::trim);
+            found.extend(
+                pieces
+                    .filter(|p| p.len() >= MIN_PIECE_LEN)
+                    .map(str::to_owned),
+            );
         }
         found.sort_unstable();
         found.dedup();
@@ -286,6 +294,19 @@ mod tests {
         // Quoted in another way.
         let text = r#"A='it'"'"'s-"hunter2'"#;
         assert_eq!(mask(&["it's-\"hunter2"], text), r#"A='it'"'"'***'"#);
+    }
+
+    #[test]
+    fn quoted_values_can_start_with_control_characters() {
+        let text = r"''$'\n\t''hunter2' ''$'\r\n\033''hunter3'";
+        let values = ["\n\thunter2", "\r\n\x1bhunter3"];
+        assert_eq!(mask(&values, text), "'***' '***'");
+    }
+
+    #[test]
+    fn parts_of_a_value_are_not_masked_in_other_text() {
+        let text = "/usr/projects, what is";
+        assert_eq!(mask(&["/home/josé/projects", "it's what"], text), text);
     }
 
     #[test]

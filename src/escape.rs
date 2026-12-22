@@ -16,15 +16,54 @@ pub fn escape(text: &str) -> String {
         .collect()
 }
 
+/// Takes a text back that `escape` made of `original` and a person may have changed.
+pub fn unescape(text: &str, original: &str) -> String {
+    let mut text = text.to_owned();
+    for c in original.chars() {
+        if let Some(escaped) = escaped(c) {
+            text = text.replace(&escaped, c.encode_utf8(&mut [0; 4]));
+        }
+    }
+    text
+}
+
 /// `None` if the character can be printed as it is.
-fn escaped(c: char) -> Option<String> {
+pub fn escaped(c: char) -> Option<String> {
     if matches!(c, '\\' | '\'' | '"') {
         return None;
+    }
+    if is_invisible(c) {
+        return Some(c.escape_unicode().to_string());
     }
     // At the start of a text, this would escape combining marks as well.
     let text = format!("a{c}");
     let escaped = text.escape_debug().to_string();
     (escaped != text).then(|| escaped[1..].to_owned())
+}
+
+/// What Unicode calls `Default_Ignorable_Code_Point`: terminals show nothing for these, so a text
+/// could hide something from a person.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
 }
 
 /// For whole files: keeps tabs and line breaks.
@@ -67,6 +106,16 @@ mod tests {
             escape_lines("A=1\r\n\tB=\x1b[2J\r\x07\n\nC"),
             "A=1\r\n\tB=\\u{1b}[2J\\r\\u{7}\n\nC"
         );
+    }
+
+    /// They could hide a text from a person, but not from an agent.
+    #[test]
+    fn invisible_characters_are_shown() {
+        for c in "\u{34f}\u{180b}\u{fe00}\u{fe0f}\u{e0101}\u{e01ef}\u{ad}\u{3164}".chars() {
+            let expected = format!("a\\u{{{:x}}}", u32::from(c));
+            assert_eq!(escape(&format!("a{c}")), expected);
+            assert!(!escape_json(&format!("\"a{c}\"")).contains(c));
+        }
     }
 
     #[test]
