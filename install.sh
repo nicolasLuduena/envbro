@@ -77,11 +77,6 @@ verify() {
         fail "$2 does not match its checksum, nothing was installed (expected $expected, got $actual)"
 }
 
-# Prints a directory's path without symlinks.
-real_dir() {
-    (CDPATH='' cd -- "$1" && pwd -P)
-}
-
 cleanup() {
     [ -z "$tmp" ] || rm -rf "$tmp"
     [ -z "$staged" ] || rm -f "$staged"
@@ -133,7 +128,8 @@ main() {
     case ":${PATH:-}:" in
         *":$dir:"* | *":$dir/:"*)
             found=$(command -v envbro) || found=$dir/envbro
-            if [ "$(real_dir "${found%/*}/")" != "$(real_dir "$dir")" ]; then
+            # shellcheck disable=SC3013 # dash, busybox and bash all have -ef
+            if ! [ "$found" -ef "$dir/envbro" ]; then
                 say "But \`envbro\` still runs $found, which comes first in your PATH. Remove it to use the new one."
             fi
             ;;

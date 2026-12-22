@@ -131,6 +131,20 @@ fn does_not_mistake_the_new_envbro_for_another_one() {
         .stdout(predicate::str::contains(link.to_str().unwrap()).not());
 }
 
+/// So can the binary itself, and an empty PATH entry stands for the current directory.
+#[test]
+fn does_not_mistake_a_link_to_the_new_envbro_for_another_one() {
+    let sandbox = Sandbox::releasing(WORKING, WORKING_SHA256);
+    let (links, bin) = (sandbox.dir("links"), sandbox.dir("bin"));
+    let link = links.join("envbro");
+    std::os::unix::fs::symlink(bin.join("envbro"), &link).unwrap();
+    sandbox
+        .install(&sandbox.url(), &[PathBuf::new(), links, bin])
+        .success()
+        .stdout(predicate::str::contains(link.to_str().unwrap()).not())
+        .stderr("");
+}
+
 #[test]
 fn a_failed_download_is_pointed_to_cargo() {
     let sandbox = Sandbox::new();
