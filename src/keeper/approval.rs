@@ -14,6 +14,7 @@ use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
+use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 use zbus::blocking::{connection, Connection};
 use zbus::zvariant::Value;
 
@@ -422,13 +423,20 @@ fn command_text(line: &str, is_run: bool) -> String {
 fn clean(text: &str) -> String {
     let words: Vec<_> = text.split_whitespace().map(escape).collect();
     let text = words.join(" ").replace("$(", "$ (");
-    let without_markup = text.chars().map(|c| match c {
-        '<' => '‹',
-        '>' => '›',
-        '&' => '＆',
-        c => c,
-    });
-    without_markup.collect()
+    let mut shown = String::new();
+    for c in text.chars() {
+        match c {
+            '<' => shown.push('‹'),
+            '>' => shown.push('›'),
+            '&' => shown.push('＆'),
+            // Accents. Many of them on one letter would cover the line above, with the secret's name.
+            c if c.general_category_group() == GeneralCategoryGroup::Mark => {
+                shown.extend(c.escape_unicode())
+            }
+            c => shown.push(c),
+        }
+    }
+    shown
 }
 
 fn shorten(text: &str, max: usize) -> String {
@@ -515,6 +523,13 @@ mod tests {
         let command = text.split_once("for: ").unwrap().1;
         assert_eq!(command.chars().count(), MAX_COMMAND);
         assert!(command.starts_with("sh -c true x x") && command.ends_with('…'));
+    }
+
+    #[test]
+    fn a_command_has_nothing_that_covers_other_text() {
+        assert_eq!(clean("caf\u{e9} 日本"), "caf\u{e9} 日本");
+        assert_eq!(clean("e\u{301}\u{301}x"), r"e\u{301}\u{301}x");
+        assert_eq!(clean("a\u{20dd}\u{202e}b"), r"a\u{20dd}\u{202e}b");
     }
 
     #[test]
