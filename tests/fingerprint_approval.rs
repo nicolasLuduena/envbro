@@ -145,44 +145,93 @@ fn approvals_are_reused_for_1_to_60_minutes() {
     }
 }
 
+/// The content of web/dev, read with the passphrase.
+fn stored(d: &Desktop) -> String {
+    let _ = fs::remove_file(d.path("src/new.env"));
+    let out = d.with_passphrase(&["set", "web", "dev", "-f"]);
+    assert!(out.status.success(), "{out:?}");
+    written(d)
+}
+
+fn written(d: &Desktop) -> String {
+    let files = snapshot(&d.path("src")).into_values();
+    String::from_utf8(files.flatten().collect()).unwrap()
+}
+
+fn found(d: &Desktop) -> String {
+    text(&d.with_passphrase(&["find", "--json"]))
+}
+
+/// Whatever was approved before for the same secret.
 #[test]
-fn printing_and_changing_secrets_asks_once_every_time() {
+fn changing_and_writing_secrets_asks_once_every_time() {
+    let new = "TOKEN=new";
+    let register = |env| {
+        [
+            "register",
+            "web",
+            env,
+            "--path",
+            "new.env",
+            "--describe",
+            new,
+            "-f",
+        ]
+    };
+    let add = ["add", "web/dev", "EXTRA", "--description", "more", "-f"];
+    // Each with a check that it did what it was asked to.
+    type Check = fn(&Desktop) -> bool;
+    let commands: [(&[&str], &str, usize, Check); 6] = [
+        (&add, "web/dev", 2, |d| {
+            let stored = stored(d);
+            stored.contains(FED) && stored.contains(DEV)
+        }),
+        (
+            &["describe", "web/dev", "TOKEN", "--account", "helperbot"],
+            "web/dev",
+            2,
+            |d| found(d).contains("helperbot"),
+        ),
+        (&register("dev"), "web/dev", 2, |d| {
+            stored(d).contains("canary-new-value")
+        }),
+        (&register("new"), "web/new", 2, |d| {
+            found(d).contains("web/new")
+        }),
+        (&["set", "web", "dev", "-f"], "web/dev", 2, |d| {
+            written(d).contains(DEV)
+        }),
+        (&["rm", "web", "dev", "-f"], "web/dev", 1, |d| {
+            !found(d).contains("web/dev")
+        }),
+    ];
+    // Side by side, because there is a pause after each prompt.
+    thread::scope(|scope| {
+        for (args, secret, times, did_it) in commands {
+            scope.spawn(move || {
+                let d = Desktop::new();
+                d.unlock(&["--reuse-approval", "60"]);
+                fs::write(d.path("src/new.env"), "TOKEN=canary-new-value").unwrap();
+                for before in [&USE[..], &["find"]] {
+                    assert!(d.asks(before));
+                }
+                for _ in 0..times {
+                    let (prompt, out) = d.ask(args, Answer::Approve);
+                    assert!(out.status.success(), "{args:?}: {out:?}");
+                    assert!(prompt.contains(secret), "{args:?}: {prompt}");
+                }
+                assert!(did_it(&d), "{args:?} did something else");
+            });
+        }
+    });
+}
+
+#[test]
+fn printing_secrets_asks_once_every_time() {
     let d = Desktop::new();
     d.unlock(&["--reuse-approval", "60"]);
-    for args in [&USE[..], &["run", "web/new", "--", "true"], &["find"]] {
-        d.approve(args);
-    }
-    let env_file = d.path("src/new.env");
-    fs::write(&env_file, "NEW=canary-new-value").unwrap();
-    let env_file = env_file.to_str().unwrap();
-    let register = [
-        "register",
-        "web",
-        "new",
-        "--path",
-        env_file,
-        "--describe",
-        "NEW=new",
-        "-f",
-    ];
-    let add = ["add", "web/dev", "EXTRA", "--description", "more", "-f"];
-    let describe = ["describe", "web/dev", "EXTRA", "--account", "helperbot"];
-    let set = ["set", "web", "dev", "-f"];
-    let commands = [
-        (&add[..], "web/dev"),
-        (&add, "web/dev"),
-        (&describe, "web/dev"),
-        (&describe, "web/dev"),
-        (&register, "web/new"),
-        (&register, "web/new"),
-        (&set, "web/dev"),
-        (&set, "web/dev"),
-        (&["rm", "web", "prod", "-f"], "web/prod"),
-    ];
-    for (args, secret) in commands {
-        let (prompt, out) = d.ask(args, Answer::Approve);
-        assert!(out.status.success(), "{args:?}: {out:?}");
-        assert!(prompt.contains(secret), "{args:?}: {prompt}");
+    for before in [&USE[..], &["find"]] {
+        assert!(d.asks(before));
     }
     for _ in 0..2 {
         let (prompt, code, printed) = show(&d, Answer::Approve);
@@ -190,18 +239,21 @@ fn printing_and_changing_secrets_asks_once_every_time() {
         assert!(prompt.contains("web/dev"), "{prompt}");
         assert!(printed.contains(DEV), "{printed}");
     }
+}
 
-    // They did what they were asked to.
-    let found = text(&d.with_passphrase(&["find", "--json"]));
-    for word in ["helperbot", "web/new"] {
-        assert!(found.contains(word), "{found}");
+/// The rules of a machine can make polkit remember an approval. envbro has to undo that.
+#[test]
+fn every_use_asks_even_if_polkit_would_remember() {
+    let d = Desktop::new();
+    d.sim.set(Polkit::AsksAndKeeps);
+    d.unlock(&[]);
+    for _ in 0..2 {
+        assert_used(&d.ask(&USE, Answer::Approve).1);
     }
-    assert!(!found.contains("web/prod"), "{found}");
-    let written = snapshot(&d.path("src"));
-    let written = |value: &str| written.values().any(|f| f.ends_with(value.as_bytes()));
-    let printed = show(&d, Answer::Approve).2;
-    assert!(printed.contains(FED) && printed.contains(DEV), "{printed}");
-    assert!(written("canary-new-value"));
+    fs::remove_file(d.path("src/ran")).unwrap();
+    assert_refused(&d.ask(&USE, Answer::Dismiss).1, "declined");
+    assert!(!d.path("src/ran").exists());
+    assert_used(&d.ask(&USE, Answer::Approve).1);
 }
 
 /// Whether the second prompt appears next to the first one or after it is up to envbro.
@@ -228,11 +280,6 @@ fn two_requests_at_once_need_a_touch_each() {
 /// Everything that can go wrong with the prompt, for every kind of command.
 #[test]
 fn without_an_approval_there_is_an_error_and_nothing_happens() {
-    let d = Desktop::new();
-    d.unlock(&["--reuse-approval", "60"]);
-    let vault = data_snapshot(&d.sb.vault());
-    let folder = snapshot(&d.path("src"));
-    let policy = fs::read(d.policy()).unwrap();
     let commands = [
         &USE[..],
         &["find"],
@@ -242,6 +289,21 @@ fn without_an_approval_there_is_an_error_and_nothing_happens() {
         &["describe", "web/dev", "TOKEN", "--account", "x"],
         &["rm", "web", "dev", "-f"],
     ];
+    // Side by side, because there is a pause after each prompt.
+    thread::scope(|scope| {
+        for args in commands {
+            scope.spawn(move || assert_needs_an_approval(args));
+        }
+    });
+}
+
+#[track_caller]
+fn assert_needs_an_approval(args: &[&str]) {
+    let d = Desktop::new();
+    d.unlock(&["--reuse-approval", "60"]);
+    let vault = data_snapshot(&d.sb.vault());
+    let folder = snapshot(&d.path("src"));
+    let policy = fs::read(d.policy()).unwrap();
     for (polkit, answer, error) in [
         (Some(Polkit::Asks), Some(Answer::Dismiss), "declined"),
         (Some(Polkit::Asks), Some(Answer::Fail), ""),
@@ -256,25 +318,21 @@ fn without_an_approval_there_is_an_error_and_nothing_happens() {
             Some(polkit) => d.sim.set(polkit),
             None => fs::remove_file(d.policy()).unwrap(),
         }
-        for args in commands {
-            let mut running = d.start(args);
-            let prompt = d.prompt_or(|| running.is_done());
-            assert_eq!(prompt.is_some(), answer.is_some(), "{polkit:?} {args:?}");
-            if let (Some(prompt), Some(answer)) = (prompt, answer) {
-                prompt.answer(answer);
-            }
-            assert_refused(&running.finish(), error);
+        let mut running = d.start(args);
+        let prompt = d.prompt_or(|| running.is_done());
+        assert_eq!(prompt.is_some(), answer.is_some(), "{polkit:?} {args:?}");
+        if let (Some(prompt), Some(answer)) = (prompt, answer) {
+            prompt.answer(answer);
         }
+        assert_refused(&running.finish(), error);
     }
-    assert!(data_snapshot(&d.sb.vault()) == vault, "the vault changed");
-    assert!(snapshot(&d.path("src")) == folder, "a file was written");
+    assert!(data_snapshot(&d.sb.vault()) == vault, "{args:?} did it");
+    assert!(snapshot(&d.path("src")) == folder, "{args:?} did it");
 
     // None of these counts as an approval for later.
     fs::write(d.policy(), policy).unwrap();
     d.sim.set(Polkit::Asks);
-    for args in [&USE[..], &["find"]] {
-        assert!(d.asks(args), "{args:?}");
-    }
+    assert!(d.asks(args), "{args:?}");
 }
 
 #[test]

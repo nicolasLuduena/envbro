@@ -8,6 +8,8 @@ mod support;
 
 use desktop::*;
 use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::process::Command;
 use std::time::Duration;
 use std::{fs, thread};
@@ -124,6 +126,93 @@ fn polkit_prompts_can_be_cancelled() {
     prompt.answer(Answer::Approve);
     let error = waits.join().unwrap().unwrap_err().to_string();
     assert!(error.contains("Error.Cancelled"), "{error}");
+}
+
+#[test]
+fn polkit_can_remember_an_approval_until_it_is_revoked() {
+    let d = Desktop::without_setup();
+    register(&d);
+    d.sim.set(Polkit::AsksAndKeeps);
+    let bus = connect(&d);
+    let ask = |answer| {
+        let bus = bus.clone();
+        let waits = thread::spawn(move || check(&bus, &action(), 1));
+        d.prompt_or(|| false).unwrap().answer(answer);
+        waits.join().unwrap().unwrap()
+    };
+    for _ in 0..2 {
+        assert!(!ask(Answer::Dismiss).0);
+        let (would_be, asks, _) = check(&bus, &action(), 0).unwrap();
+        assert_eq!((would_be, asks), (false, true));
+
+        let approved = ask(Answer::Approve);
+        assert!(approved.0);
+        let id = &approved.2["polkit.temporary_authorization_id"];
+        for flags in [0, 1] {
+            assert_eq!(check(&bus, &action(), flags).unwrap(), approved);
+        }
+        let revoke = |id: &str| polkit(&bus, "RevokeTemporaryAuthorizationById", &id);
+        assert!(revoke("another").is_err());
+        revoke(id).unwrap();
+        assert!(revoke(id).is_err());
+    }
+}
+
+#[test]
+fn a_logout_changes_the_session_without_a_signal() {
+    let d = Desktop::without_setup();
+    let bus = connect(&d);
+    let signals = "type='signal',sender='org.freedesktop.login1'";
+    let signals = zbus::MatchRule::try_from(signals).unwrap();
+    let mut signals = MessageIterator::for_match_rule(signals, &bus, None).unwrap();
+    let session = || {
+        let properties = "org.freedesktop.DBus.Properties";
+        let interface = "org.freedesktop.login1.Session";
+        let mut all: HashMap<String, OwnedValue> =
+            login(&bus, SESSION, properties, "GetAll", &interface);
+        let state: String = all.remove("State").unwrap().try_into().unwrap();
+        let leader = u32::try_from(all.remove("Leader").unwrap()).unwrap();
+        (state, leader)
+    };
+    let (state, leader) = session();
+    let process = Process::of(leader as i32).unwrap();
+    assert_eq!(state, "active");
+    assert!(!process.is_gone(Duration::ZERO));
+    d.sim.log_out();
+    assert!(process.is_gone(Duration::ZERO));
+    assert_eq!(session(), ("closing".to_owned(), leader));
+    d.sim.log_in();
+    let (state, new) = session();
+    assert_eq!(state, "active");
+    assert_ne!(new, leader);
+    // The first signal is this one.
+    d.sim.lock_session(SESSION);
+    let signal = signals.next().unwrap().unwrap();
+    assert_eq!(signal.header().member().unwrap(), "Lock");
+}
+
+#[test]
+fn logind_and_the_compositor_can_go_away() {
+    let d = Desktop::without_setup();
+    let bus = connect(&d);
+    let ids = zbus::blocking::fdo::DBusProxy::new(&bus).unwrap();
+    let has = |name: &str| ids.name_has_owner(name.try_into().unwrap()).unwrap();
+    d.sim.stop_logind();
+    assert!(!has("org.freedesktop.login1") && has("org.freedesktop.PolicyKit1"));
+    d.sim.start_logind();
+    assert!(has("org.freedesktop.login1"));
+
+    for _ in 0..2 {
+        let compositor = Compositor::start(&d, "wayland-7", false);
+        let mut client = UnixStream::connect(d.path("run/wayland-7")).unwrap();
+        // get_registry, whose answer names what the compositor has.
+        let request = [1u32, 12 << 16 | 1, 2].map(u32::to_ne_bytes).concat();
+        client.write_all(&request).unwrap();
+        client.read_exact(&mut [0; 8]).unwrap();
+        assert_eq!(compositor.stop(), 1);
+        client.read_to_end(&mut vec![]).unwrap();
+        assert!(UnixStream::connect(d.path("run/wayland-7")).is_err());
+    }
 }
 
 #[test]

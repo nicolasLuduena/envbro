@@ -6,6 +6,7 @@ mod desktop;
 mod support;
 
 use desktop::*;
+use std::cell::RefCell;
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
@@ -15,9 +16,15 @@ use support::{assert_no_values, copy_dir, data_snapshot, files, BIN, PASS};
 
 const USE: [&str; 5] = ["run", "web/dev", "--", "touch", "ran"];
 
-/// Whether nothing or a request is waiting when this happens, the key is gone afterwards.
 #[track_caller]
 fn assert_locks(d: &Desktop, event: impl Fn(&Desktop)) {
+    assert_locks_until(d, event, |_| ());
+}
+
+/// Whether nothing or a request is waiting when this happens, the key is gone afterwards.
+/// `restore` makes it possible to unlock the vault again.
+#[track_caller]
+fn assert_locks_until(d: &Desktop, event: impl Fn(&Desktop), restore: impl Fn(&Desktop)) {
     let background = d.unlock(&["--reuse-approval", "60"]);
     for args in [&USE[..], &["find"]] {
         assert!(d.asks(args), "{args:?}");
@@ -28,6 +35,7 @@ fn assert_locks(d: &Desktop, event: impl Fn(&Desktop)) {
     d.assert_locked();
 
     // What was approved before is forgotten too.
+    restore(d);
     let background = d.unlock(&["--reuse-approval", "60"]);
     let mut finding = d.start(&["find"]);
     d.prompt(&mut finding).answer(Answer::Approve);
@@ -59,6 +67,52 @@ fn locks_before_the_machine_sleeps() {
 #[test]
 fn locks_when_the_session_ends() {
     assert_locks(&Desktop::new(), |d| d.sim.remove_session(SESSION));
+}
+
+/// As long as the background process runs, no signal comes.
+#[test]
+fn locks_when_the_user_logs_out() {
+    assert_locks_until(&Desktop::new(), |d| d.sim.log_out(), |d| d.sim.log_in());
+}
+
+/// Whether `unlock` fails or the vault is locked right after it is up to envbro.
+#[test]
+fn nothing_can_be_unlocked_in_a_session_that_ends() {
+    let d = Desktop::new();
+    d.sim.log_out();
+    let (status, printed) = d.answer(&["unlock"], PASS);
+    assert!(matches!(status.code(), Some(0 | 1)), "{printed}");
+    d.assert_locked();
+    assert!(d.background().is_none(), "something still runs");
+}
+
+#[test]
+fn locks_when_logind_goes_away() {
+    let stop = |d: &Desktop| d.sim.stop_logind();
+    assert_locks_until(&Desktop::new(), stop, |d| d.sim.start_logind());
+}
+
+#[track_caller]
+fn assert_locks_without_compositor(offers_lock_notifier: bool) {
+    let mut d = Desktop::new();
+    d.env.insert("WAYLAND_DISPLAY", "wayland-7".into());
+    let start = |d: &Desktop| Compositor::start(d, "wayland-7", offers_lock_notifier);
+    let compositor = RefCell::new(start(&d));
+    assert_locks_until(
+        &d,
+        |_| assert!(compositor.borrow().stop() > 0, "nobody listens"),
+        |d| drop(compositor.replace(start(d))),
+    );
+}
+
+#[test]
+fn locks_when_the_compositor_goes_away() {
+    assert_locks_without_compositor(true);
+}
+
+#[test]
+fn locks_when_a_compositor_without_the_lock_notifier_goes_away() {
+    assert_locks_without_compositor(false);
 }
 
 #[test]

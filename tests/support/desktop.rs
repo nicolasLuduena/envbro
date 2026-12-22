@@ -11,6 +11,7 @@ use rustix::event::{poll, PollFd, PollFlags};
 use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
@@ -40,6 +41,8 @@ const LONG_MINUTE: &str = "600000";
 pub const SESSION: &str = "/org/freedesktop/login1/session/c7";
 pub const OTHER_SESSION: &str = "/org/freedesktop/login1/session/c8";
 const SESSION_ID: &str = "c7";
+/// The detail of polkit with the id of a temporary authorization.
+const KEPT: &str = "polkit.temporary_authorization_id";
 const LOGIN: &str = "/org/freedesktop/login1";
 
 pub fn uid() -> u32 {
@@ -54,6 +57,8 @@ pub fn action() -> String {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Polkit {
     Asks,
+    /// As with `auth_self_keep`: no prompt after an approval, until that is revoked.
+    AsksAndKeeps,
     HasNoAgent,
     /// Rules on this machine that decide without asking.
     AlwaysYes,
@@ -98,9 +103,7 @@ impl Desktop {
     pub fn without_setup() -> Self {
         let sb = Sandbox::new();
         let root = sb.vault().parent().unwrap().to_owned();
-        for sub in ["run", "bin", "actions"] {
-            fs::create_dir(root.join(sub)).unwrap();
-        }
+        fs::create_dir(root.join("bin")).unwrap();
         let at = |sub: &str| root.join(sub).to_str().unwrap().to_owned();
         assert!(at("run/envbro.sock").len() < 100, "TMPDIR is too long");
         script(&root.join("bin/sudo"), SUDO);
@@ -117,6 +120,8 @@ impl Desktop {
             actions: root.join("actions"),
             polkit: Mutex::new(Polkit::Asks),
             has_session: Mutex::new(true),
+            leader: Mutex::new(start_leader()),
+            kept: Mutex::default(),
             waiting: Mutex::default(),
             callers: Mutex::default(),
             prompts,
@@ -132,9 +137,8 @@ impl Desktop {
                 }
             }
         });
-        for name in ["org.freedesktop.PolicyKit1", "org.freedesktop.login1"] {
-            sim.bus.request_name(name).unwrap();
-        }
+        sim.bus.request_name("org.freedesktop.PolicyKit1").unwrap();
+        sim.start_logind();
 
         // In case envbro looks for the usual buses instead of the simulated one.
         let nowhere = format!("unix:path={}", at("no-bus"));
@@ -375,6 +379,7 @@ impl Drop for Desktop {
     /// Leaves no process behind, whatever went wrong.
     fn drop(&mut self) {
         self.stop_bus();
+        self.sim.log_out();
         let mut left = std::mem::take(&mut *self.sim.callers.lock().unwrap());
         left.extend(UnixStream::connect(self.socket()).ok().and_then(|socket| {
             let peer = rustix::net::sockopt::socket_peercred(socket).ok()?;
@@ -546,6 +551,7 @@ pub struct Prompt {
     pub text: String,
     sim: Arc<Simulation>,
     serial: String,
+    subject: String,
 }
 
 impl Prompt {
@@ -555,9 +561,14 @@ impl Prompt {
         let Some(call) = waiting.remove(&self.serial) else {
             return;
         };
-        let dismissed = matches!(answer, Answer::Dismiss).then_some(("polkit.dismissed", "true"));
-        let approved = matches!(answer, Answer::Approve);
-        let _ = self.sim.decide(&call, (approved, false), dismissed);
+        let _ = match answer {
+            Answer::Approve => self.sim.approve(&call, self.subject),
+            Answer::Dismiss => {
+                let dismissed = [("polkit.dismissed", "true")];
+                self.sim.decide(&call, (false, false), &dismissed)
+            }
+            Answer::Fail => self.sim.decide(&call, (false, false), &[]),
+        };
     }
 }
 
@@ -568,6 +579,10 @@ pub struct Simulation {
     pub polkit: Mutex<Polkit>,
     /// Whether the user has a session with a screen.
     pub has_session: Mutex<bool>,
+    /// The process whose end is the logout.
+    leader: Mutex<Child>,
+    /// Temporary authorizations: the subject of each, by id.
+    kept: Mutex<BTreeMap<String, String>>,
     /// The calls that wait for an answer to a prompt, by sender and cancellation id.
     waiting: Mutex<HashMap<String, Message>>,
     callers: Mutex<Vec<Process>>,
@@ -604,6 +619,29 @@ impl Simulation {
         let removed = (id, ObjectPath::try_from(path).unwrap());
         let manager = "org.freedesktop.login1.Manager";
         self.emit(LOGIN, manager, "SessionRemoved", &removed);
+    }
+
+    /// As systemd 262 does it if it doesn't kill the user's processes: the leader of the session
+    /// is gone and its state is "closing", and nothing tells so on the bus. `SessionRemoved` would
+    /// only come once envbro's own process is gone as well.
+    pub fn log_out(&self) {
+        let mut leader = self.leader.lock().unwrap();
+        let _ = leader.kill();
+        let _ = leader.wait();
+    }
+
+    /// The session has a leader again, after `log_out`.
+    pub fn log_in(&self) {
+        *self.leader.lock().unwrap() = start_leader();
+    }
+
+    /// logind leaves the bus, where polkit stays.
+    pub fn stop_logind(&self) {
+        assert!(self.bus.release_name("org.freedesktop.login1").unwrap());
+    }
+
+    pub fn start_logind(&self) {
+        self.bus.request_name("org.freedesktop.login1").unwrap();
     }
 
     pub fn lock_session(&self, path: &str) {
@@ -655,6 +693,14 @@ impl Simulation {
                 }
                 self.bus.reply(&header, &())
             }
+            ("org.freedesktop.PolicyKit1.Authority", "RevokeTemporaryAuthorizationById") => {
+                let id: String = body.deserialize()?;
+                if self.kept.lock().unwrap().remove(&id).is_none() {
+                    let error = format!("No such authorization with id `{id}'");
+                    return self.refuse(&call, "Failed", &error);
+                }
+                self.bus.reply(&header, &())
+            }
             ("org.freedesktop.login1.Manager", "Inhibit") => {
                 let (what, _, _, mode): (String, String, String, String) = body.deserialize()?;
                 if (what.as_str(), mode.as_str()) != ("sleep", "delay") {
@@ -680,7 +726,14 @@ impl Simulation {
                     let session = (id, ObjectPath::try_from(path).unwrap());
                     HashMap::from([("Display", Value::new(session))])
                 } else if path == SESSION {
+                    let mut leader = self.leader.lock().unwrap();
+                    let state = match leader.try_wait().unwrap() {
+                        None => "active",
+                        Some(_) => "closing",
+                    };
                     HashMap::from([
+                        ("Leader", Value::from(leader.id())),
+                        ("State", Value::from(state)),
                         ("Id", Value::from(SESSION_ID)),
                         ("LockedHint", Value::from(false)),
                     ])
@@ -701,7 +754,7 @@ impl Simulation {
     }
 
     fn check(self: &Arc<Self>, call: &Message, sender: &str) -> zbus::Result<()> {
-        type Subject = (String, HashMap<String, OwnedValue>);
+        type Subject = (String, BTreeMap<String, OwnedValue>);
         let body = call.body();
         let (subject, action, details, flags, id): (Subject, String, Strings, u32, String) =
             body.deserialize()?;
@@ -721,7 +774,11 @@ impl Simulation {
             return self.refuse(call, "NotAuthorized", error);
         }
 
-        let result = ("polkit.result", "auth_self");
+        let by = format!("{subject:?}");
+        let kept = self.kept.lock().unwrap().clone();
+        if let Some((id, _)) = kept.iter().find(|(_, subject)| **subject == by) {
+            return self.decide(call, (true, false), &[(KEPT, id)]);
+        }
         // The agent belongs to the session with the screen.
         let elsewhere = subject.0 == "unix-session"
             && subject
@@ -730,10 +787,15 @@ impl Simulation {
                 .and_then(|id| id.downcast_ref::<&str>().ok())
                 != Some(SESSION_ID);
         match *self.polkit.lock().unwrap() {
-            Polkit::AlwaysYes => return self.decide(call, (true, false), None),
-            Polkit::AlwaysNo => return self.decide(call, (false, false), None),
-            Polkit::Asks if flags & 1 == 1 && !elsewhere => (),
-            _ => return self.decide(call, (false, true), Some(result)),
+            Polkit::AlwaysYes => return self.decide(call, (true, false), &[]),
+            Polkit::AlwaysNo => return self.decide(call, (false, false), &[]),
+            Polkit::Asks | Polkit::AsksAndKeeps if flags & 1 == 1 && !elsewhere => (),
+            Polkit::AsksAndKeeps => {
+                let retains = ("polkit.retains_authorization_after_challenge", "1");
+                let result = ("polkit.result", "auth_self_keep");
+                return self.decide(call, (false, true), &[result, retains]);
+            }
+            _ => return self.decide(call, (false, true), &[("polkit.result", "auth_self")]),
         }
         let serial = sender.to_owned() + &id;
         let mut waiting = self.waiting.lock().unwrap();
@@ -751,17 +813,28 @@ impl Simulation {
             text: expand(message, &details),
             sim: self.clone(),
             serial,
+            subject: by,
         });
         Ok(())
+    }
+
+    fn approve(&self, call: &Message, subject: String) -> zbus::Result<()> {
+        if *self.polkit.lock().unwrap() != Polkit::AsksAndKeeps {
+            return self.decide(call, (true, false), &[]);
+        }
+        // Like the ids of polkit, never the same twice.
+        let id = format!("tmpauthz{}", call.primary_header().serial_num());
+        self.kept.lock().unwrap().insert(id.clone(), subject);
+        self.decide(call, (true, false), &[(KEPT, &id)])
     }
 
     fn decide(
         &self,
         call: &Message,
         (is_authorized, is_challenge): (bool, bool),
-        detail: Option<(&str, &str)>,
+        details: &[(&str, &str)],
     ) -> zbus::Result<()> {
-        let details: HashMap<_, _> = detail.into_iter().collect();
+        let details: HashMap<_, _> = details.iter().copied().collect();
         self.bus
             .reply(&call.header(), &((is_authorized, is_challenge, details),))
     }
@@ -835,14 +908,7 @@ fn start_bus(root: &Path) -> (Child, String) {
     .arg(config)
     .stdin(Stdio::null())
     .stdout(Stdio::piped());
-    // In case the test is killed.
-    unsafe {
-        cmd.pre_exec(|| {
-            rustix::process::set_parent_process_death_signal(Some(Signal::KILL))?;
-            Ok(())
-        })
-    };
-    let mut daemon = cmd.spawn().unwrap();
+    let mut daemon = spawn_helper(cmd);
     let mut address = String::new();
     BufReader::new(daemon.stdout.take().unwrap())
         .read_line(&mut address)
@@ -851,26 +917,62 @@ fn start_bus(root: &Path) -> (Child, String) {
     (daemon, address.trim().to_owned())
 }
 
+fn start_leader() -> Child {
+    let mut cmd = Command::new("sleep");
+    cmd.arg("infinity").env_clear().stdout(Stdio::null());
+    spawn_helper(cmd)
+}
+
+/// A process that ends with the test, also when that is killed.
+fn spawn_helper(mut cmd: Command) -> Child {
+    unsafe {
+        cmd.pre_exec(|| {
+            rustix::process::set_parent_process_death_signal(Some(Signal::KILL))?;
+            Ok(())
+        })
+    };
+    cmd.spawn().unwrap()
+}
+
 /// A Wayland compositor that only tells its clients about the lock screen, if it offers that.
 pub struct Compositor {
+    listener: UnixListener,
+    socket: PathBuf,
+    clients: Arc<Mutex<Vec<UnixStream>>>,
     notifications: Arc<Mutex<Vec<(UnixStream, u32)>>>,
 }
 
 impl Compositor {
     /// envbro finds it if `WAYLAND_DISPLAY` has this name.
     pub fn start(d: &Desktop, name: &str, offers_lock_notifier: bool) -> Self {
-        let listener = UnixListener::bind(d.path("run").join(name)).unwrap();
-        let notifications = Arc::default();
+        let socket = d.path("run").join(name);
         let new = Self {
-            notifications: Arc::clone(&notifications),
+            listener: UnixListener::bind(&socket).unwrap(),
+            socket,
+            clients: Arc::default(),
+            notifications: Arc::default(),
         };
+        let listener = new.listener.try_clone().unwrap();
+        let clients = new.clients.clone();
+        let notifications = new.notifications.clone();
         thread::spawn(move || {
             for client in listener.incoming().map_while(Result::ok) {
+                clients.lock().unwrap().push(client.try_clone().unwrap());
                 let notifications = notifications.clone();
                 thread::spawn(move || serve(client, offers_lock_notifier, &notifications));
             }
         });
         new
+    }
+
+    /// Ends it, as in a crash: every connection is closed. Returns how many there were.
+    pub fn stop(&self) -> usize {
+        fs::remove_file(&self.socket).unwrap();
+        rustix::net::shutdown(&self.listener, rustix::net::Shutdown::Both).unwrap();
+        let clients = self.clients.lock().unwrap();
+        // Fails for those that are gone already.
+        let closed = clients.iter().map(|c| c.shutdown(Shutdown::Both));
+        closed.filter(Result::is_ok).count()
     }
 
     /// Tells every client that asked for it. Returns how many there are.
