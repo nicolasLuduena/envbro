@@ -1,10 +1,14 @@
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use envbro::commands;
-use envbro::name::Name;
+use envbro::escape::tell;
+use envbro::info::InfoChange;
+use envbro::name::{Key, Name, SecretName};
 use envbro::vault::{UnlockedVault, Vault};
 use secrecy::SecretString;
+use std::ffi::OsString;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 #[derive(Parser)]
 #[command(name = "envbro")]
@@ -17,6 +21,53 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Finds keys by what they are for
+    ///
+    /// Searches the names and descriptions of keys, not their values. Prints the keys that any of
+    /// the words applies to, starting with the best match.
+    Find {
+        /// Words to search for. Without any, all keys are printed
+        words: Vec<String>,
+        /// Print a JSON array
+        #[arg(long)]
+        json: bool,
+    },
+    /// Runs a command with a secret in its environment
+    ///
+    /// The command gets every key of the secret as an environment variable. Their values are masked
+    /// in what it prints.
+    Run {
+        /// Secret to use, as <project>/<environment>
+        secret: SecretName,
+        /// Command to run, with its arguments
+        #[arg(last = true, required = true)]
+        command: Vec<OsString>,
+    },
+    /// Adds one key to a secret
+    ///
+    /// The value is read from stdin, or asked for at a terminal.
+    Add {
+        /// Secret to add it to, as <project>/<environment>
+        secret: SecretName,
+        /// Name of the environment variable
+        key: Key,
+        #[command(flatten)]
+        info: InfoChange,
+        /// Skip confirmation prompts, and replace the value if there is one
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Says what a stored key is for
+    ///
+    /// Only changes what the options give.
+    Describe {
+        /// Secret that has the key, as <project>/<environment>
+        secret: SecretName,
+        /// Name of the environment variable
+        key: Key,
+        #[command(flatten)]
+        info: InfoChange,
+    },
     /// Sets the environment for a project
     Set {
         /// Project name
@@ -36,6 +87,9 @@ enum Commands {
         /// Path to a local environment file
         #[arg(long)]
         path: PathBuf,
+        /// What a key in the file is for. Needed for each key that isn't stored yet
+        #[arg(long, value_name = "KEY=TEXT", value_parser = parse_description_of_key)]
+        describe: Vec<(Key, String)>,
         /// Skip confirmation prompts
         #[arg(short, long)]
         force: bool,
@@ -66,13 +120,22 @@ enum Commands {
     },
 }
 
-fn main() -> Result<()> {
+fn parse_description_of_key(text: &str) -> Result<(Key, String)> {
+    let (key, text) = text
+        .split_once('=')
+        .context("a description is given as KEY=TEXT")?;
+    Ok((key.parse()?, text.to_owned()))
+}
+
+fn main() -> Result<ExitCode> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .with_writer(std::io::stderr)
+        // It would panic if nobody reads stderr.
+        .log_internal_errors(false)
         .init();
 
     let cli = parse_args();
@@ -80,14 +143,60 @@ fn main() -> Result<()> {
     let vault = Vault::from_env()?;
     if let Some(notice) = vault.old_vault_notice() {
         // Registering is the way out, so it goes ahead and starts a new vault next to the old one.
-        if !vault.exists()? && !matches!(cli.command, Commands::Register { .. }) {
+        let starts_vault = matches!(
+            cli.command,
+            Commands::Register { .. } | Commands::Add { .. }
+        );
+        if !vault.exists()? && !starts_vault {
             bail!(notice);
         }
-        // Not a log message, which RUST_LOG could hide.
-        eprintln!("Warning: {notice}");
+        tell(&format!("Warning: {notice}"));
     }
 
     match cli.command {
+        Commands::Find { words, json } => commands::find(
+            commands::FindArgs {
+                words: &words,
+                json,
+            },
+            unlock_if_exists(&vault)?.as_ref(),
+        ),
+        Commands::Run { secret, command } => {
+            let code = commands::run(
+                commands::RunArgs {
+                    project: &secret.project,
+                    env: &secret.env,
+                    command: &command,
+                },
+                unlock(&vault)?,
+            )?;
+            return Ok(ExitCode::from(code));
+        }
+        Commands::Add {
+            secret,
+            key,
+            info,
+            force,
+        } => commands::add(
+            commands::AddArgs {
+                project: &secret.project,
+                env: &secret.env,
+                key: &key,
+                info,
+                force,
+            },
+            unlock_if_exists(&vault)?,
+            || create(&vault),
+        ),
+        Commands::Describe { secret, key, info } => commands::describe(
+            commands::DescribeArgs {
+                project: &secret.project,
+                env: &secret.env,
+                key: &key,
+                info,
+            },
+            &unlock(&vault)?,
+        ),
         Commands::Set {
             project,
             env,
@@ -104,19 +213,21 @@ fn main() -> Result<()> {
             project,
             env,
             path,
+            describe,
             force,
         } => {
-            // Before a new vault is created, and before asking for the passphrase.
+            // Before asking for the passphrase.
             let env_file = commands::read_env_file(&path)?;
-            let passphrase = read_passphrase(!vault.exists()?)?;
             commands::register(
                 commands::RegisterArgs {
                     project: &project,
                     env: &env,
+                    descriptions: describe.into_iter().collect(),
                     force,
                 },
                 &env_file,
-                &vault.unlock_or_create(&passphrase)?,
+                unlock_if_exists(&vault)?,
+                || create(&vault),
             )
         }
         Commands::Rm {
@@ -135,16 +246,17 @@ fn main() -> Result<()> {
             commands::ListArgs {
                 project: project.as_deref(),
             },
-            &vault,
+            unlock_if_exists(&vault)?.as_ref(),
         ),
         Commands::Show { project, env } => commands::show(
             commands::ShowArgs {
                 project: &project,
                 env: &env,
             },
-            &unlock(&vault)?,
+            || unlock(&vault),
         ),
-    }
+    }?;
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Exits if the arguments are wrong, which includes names that aren't valid.
@@ -169,6 +281,14 @@ fn unlock(vault: &Vault) -> Result<UnlockedVault> {
         bail!("Environment not found");
     }
     vault.unlock(&read_passphrase(false)?)
+}
+
+fn unlock_if_exists(vault: &Vault) -> Result<Option<UnlockedVault>> {
+    vault.exists()?.then(|| unlock(vault)).transpose()
+}
+
+fn create(vault: &Vault) -> Result<UnlockedVault> {
+    vault.unlock_or_create(&read_passphrase(true)?)
 }
 
 /// A passphrase for a new vault is typed twice: from then on it is the only one that works.

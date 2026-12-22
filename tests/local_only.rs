@@ -60,7 +60,15 @@ fn register_has_no_ticket_or_filename() {
         let out = sb.run(
             PASS,
             &[
-                "register", "proj", "flagged", "--path", &path, flag, "value",
+                "register",
+                "proj",
+                "flagged",
+                "--path",
+                &path,
+                "--describe",
+                "A=what A is for",
+                flag,
+                "value",
             ],
         );
         assert!(!out.status.success(), "{flag} is still accepted: {out:?}");
@@ -113,14 +121,45 @@ fn commands_open_no_network_sockets() {
     let sb = Sandbox::new();
     let path = sb.source("A=1");
     let cwd = tempfile::tempdir().unwrap();
-    let commands: [&[&str]; 5] = [
-        &["register", "proj", "dev", "--path", &path],
+    let commands: [&[&str]; 8] = [
+        &[
+            "register",
+            "proj",
+            "dev",
+            "--path",
+            &path,
+            "--describe",
+            "A=what A is for",
+        ],
         &["list"],
         &["show", "proj", "dev"],
         &["set", "proj", "dev", "-f"],
+        &[
+            "describe",
+            "proj/dev",
+            "A",
+            "--description",
+            "something else",
+        ],
+        &["find", "something"],
+        &["run", "proj/dev", "--", "true"],
         &["rm", "proj", "dev", "-f"],
     ];
     for args in commands {
+        // `show` only works at a terminal, whose buffer easily holds what it prints.
+        if args[0] == "show" {
+            let mut terminal = terminal::Terminal::start(&sb, Some(PASS), cwd.path(), args);
+            let started = Instant::now();
+            let mut seen = vec![];
+            while terminal.child.try_wait().unwrap().is_none() && started.elapsed() < TIMEOUT {
+                seen.extend(network_sockets(terminal.child.id()));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let (status, printed) = terminal.exit();
+            assert!(status.success(), "envbro {args:?} failed: {printed}");
+            assert!(seen.is_empty(), "envbro {args:?} opened {seen:?}");
+            continue;
+        }
         let mut child = Command::new(BIN)
             .args(args)
             .current_dir(cwd.path())

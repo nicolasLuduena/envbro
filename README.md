@@ -6,6 +6,9 @@ Tired of juggling multiple environment files? EnvBro is here to help! This CLI (
 **Features**
 ------------
 
+* **Find**: Find the right key by what it is for with `envbro find`.
+* **Run**: Run a command with a secret in its environment, without printing it, using `envbro run`.
+* **Add** and **Describe**: Add single keys and say what they are for, with `envbro add` and `envbro describe`.
 * **Register**: Add a new environment to a project from a local file using `envbro register`.
 * **Set**: Set the environment for a project by running `envbro set`.
 * **Rm**: Remove an environment from a project with `envbro rm`.
@@ -24,15 +27,84 @@ cargo install envbro
 **Usage**
 ---------
 
+A secret is a project's environment, written `<project>/<environment>`. It has one or more keys, which are the variables of an env file. Each key has a description of what it is for.
+
+### Find a Key
+
+```bash
+$ envbro find github push envbro
+github/envbro-release   GITHUB_TOKEN
+  account: nicolasLuduena   access: read/write, envbro repo only
+  for: publishing releases   expires: 2027-03-01   tags: push
+```
+
+This searches names, descriptions and other metadata, but not values, and never prints a value. You can quote the words together or not. It prints every key that any of the words applies to, starting with the best match. Without words it prints all keys, and with `--json` it prints them as a JSON array.
+
+`find` and `run` warn on stderr about keys that have expired or expire within 14 days.
+
+### Run a Command With a Secret
+
+```bash
+envbro run <project_name>/<environment> -- <command>
+```
+
+The command gets all keys of the secret as environment variables, but not `ENVBRO_PASSPHRASE`. envbro exits with the command's exit code, or 128 + N if signal N ended it. If the command can't be started, that is 127 if it wasn't found and 126 otherwise.
+
+Values are shown as `***` in the command's output, also with the quotes that `printenv` adds at a terminal. This catches accidents. It doesn't stop a command that wants to give a value away, and it can't recognize:
+
+* a value in another form, such as Base64 or JSON escapes, or with line wrapping or colors inside,
+* a part of a value, except whole lines of a value with several lines,
+* values of 1 to 3 characters, and lines that short, unless the value stands alone as in `PORT=80`,
+* the start of a value at a terminal, if the output pauses in the middle of it. Then up to 3 characters appear, but at most a quarter of the value,
+* what the command writes to files or sends over the network.
+
+Other text that is the same as a value is masked too. If a value has quotes or control characters, so is text that is the same as a piece of 8 or more characters between them.
+
+At a terminal, the command gets a terminal of its own, so colors and interactive commands work. If its output or its input is redirected, it gets pipes, and stdout and stderr stay separate. `run` doesn't work on Windows yet.
+
+With pipes, envbro waits until processes that the command left in the background have closed them too, as `| cat` would. A signal such as Ctrl-C ends that. If the signal also ended the command, those processes have 3 seconds to finish. If they take longer, or if nobody reads the last output for another second, the rest is lost and envbro exits with 128 + N. With a terminal of its own, a command can't be suspended with Ctrl-Z. If it stops itself, envbro stops too, and `fg` continues both.
+
+### Add a Key
+
+```bash
+envbro add <project_name>/<environment> <KEY> --description "publishing releases" < token.txt
+```
+
+The value comes from stdin, without the line break at its end. At a terminal, envbro asks for the value and the description. If you give a description there as well, for example one that an agent suggested, you can still change it.
+
+A key can't be added without a description. These options are optional:
+
+* `--account`: whose key it is.
+* `--access`: what it can do.
+* `--applies-to`: the environment, repo or host it works for.
+* `--expires`: the last day on which it works, as `YYYY-MM-DD`.
+* `--tag`: another word to find it by. You can give several. They replace all tags the key had.
+
+If the key is there already, envbro asks before it replaces the value. Without a terminal that needs `--force`. Metadata that you don't give stays as it is.
+
+### Describe a Stored Key
+
+```bash
+envbro describe <project_name>/<environment> <KEY> --description "publishing releases"
+```
+
+This takes the same options as `add` and only changes what you give. An empty text removes an optional entry, and so does `--expires never`. Use it for keys from older vaults, which have no description yet.
+
 ### Register New Environment
 
 Add a new environment to a project from a local file:
 
 ```bash
-envbro register <project_name> <environment> --path=<file_path>
+envbro register <project_name> <environment> --path=<file_path> [--describe KEY=TEXT]...
 ```
 
-Replace `<project_name>`, `<environment>` and `<file_path>` with your actual values. The first environment you register creates the vault.
+Replace `<project_name>`, `<environment>` and `<file_path>` with your actual values. The first environment you register or key you add creates the vault.
+
+envbro asks what each new key in the file is for. Without a terminal, give a `--describe KEY=TEXT` for each of them. Nothing is stored if one is missing. Keys that the environment already has keep their description.
+
+If other content is stored, envbro shows a diff and asks for confirmation (skip with `--force`). Without a terminal, replacing it needs `--force`.
+
+The file has a `KEY=value` on each line, with comments, blank lines, `export` and quotes as usual. envbro refuses a file with other lines. If a line may be the end of a Base64 value without quotes, the error gives its number instead of the key. It doesn't replace `$OTHER` in values.
 
 ### Set Environment
 
@@ -42,7 +114,7 @@ Set the environment for a project by running:
 envbro set <project_name> <environment>
 ```
 
-This decrypts the stored file and writes it into the current directory under the filename it was registered with. If a different file with that name is already there, it shows a diff and asks for confirmation first (skip with `--force`).
+This decrypts the stored file and writes it into the current directory under the filename it was registered with. If a different file with that name is already there, it shows a diff and asks for confirmation first (skip with `--force`). Without a terminal it needs `--force`, and never prints values.
 
 ### Remove Environment
 
@@ -68,13 +140,15 @@ View the contents of an environment file:
 envbro show <project_name> <environment>
 ```
 
+This only works at a terminal, so that scripts and agents don't print secrets by accident. They can use `envbro run`.
+
 ### Names
 
-Project and environment names have 1 to 64 characters: ASCII letters, digits, `.`, `_` and `-`. They can't start with `.` or `-`. envbro rejects any other name.
+Project and environment names have 1 to 64 characters: ASCII letters, digits, `.`, `_` and `-`. They can't start with `.` or `-`. envbro rejects any other name. Keys have ASCII letters, digits, `_`, `.` and `-`, and start with a letter or `_`.
 
 ### Passphrase
 
-One passphrase opens the whole vault: the one you give when you register the first environment. envbro rejects any other, so a typo can't add an environment that your usual passphrase won't open.
+One passphrase opens the whole vault: the one you give when you register the first environment or add the first key. envbro rejects any other, so a typo can't add an environment that your usual passphrase won't open.
 
 The vault has a random key that encrypts every environment, and the passphrase protects that key. If you forget the passphrase, the vault can't be opened.
 
@@ -82,11 +156,17 @@ The vault has a random key that encrypts every environment, and the passphrase p
 
 The vault is a folder of encrypted files, `~/.envbro` by default, and envbro never sends it anywhere. Several `envbro` processes can use it at once.
 
-The contents of your env files are encrypted. Project names, environment names and filenames are not. envbro refuses contents that were changed or swapped, but it can't tell if someone who can write to the folder puts back an older version of it.
+Everything about your env files is encrypted: contents, names, filenames and what each key is for. So every command, `list` included, needs the passphrase. Without it, the folder only shows how many environments there are and how big their files are. envbro refuses contents that were changed or swapped, but it can't tell if someone who can write to the folder puts back an older version of it.
 
 To move a vault to another machine, copy the whole folder.
 
 ### Vaults From Older Versions
+
+Vaults whose names weren't encrypted yet are upgraded the first time you unlock them. Older versions of envbro can't open them after that. If a file in the vault can't be read at that moment, envbro leaves the vault as it is, and only commands that read it work until the file can be read again. The error names the files. Delete those that you give up.
+
+A project or environment whose name isn't valid any more also keeps the vault as it is. Use the older version of envbro to register it under another name and to remove it under the old one.
+
+In those vaults an environment could be any text. `find` and `describe` tell you if they can't read the keys of one because it has a line that isn't `KEY=value`. To fix it, write the file with `envbro set`, correct it and register it again.
 
 Older versions of envbro kept the vault in an [Iroh](https://iroh.computer) database (`iroh-data`), which this version can't open. envbro tells you when it finds one. Register your env files again to start a new vault in the same folder. envbro leaves the old files (`iroh-data` and `manifest.json`) as they are, so you can delete them once you don't need them.
 

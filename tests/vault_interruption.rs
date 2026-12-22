@@ -44,12 +44,10 @@ fn limited(sb: &Sandbox, stop: Stop, blocks: u32, args: &[&str]) -> Output {
 
 fn limited_register(sb: &Sandbox, stop: Stop, blocks: u32, env: &str, content: &str) -> Output {
     let path = sb.source(content);
-    limited(
-        sb,
-        stop,
-        blocks,
-        &["register", "web", env, "--path", &path, "-f"],
-    )
+    let describe = describe_args(content);
+    let mut args = vec!["register", "web", env, "--path", &path, "-f"];
+    args.extend(describe.iter().map(String::as_str));
+    limited(sb, stop, blocks, &args)
 }
 
 /// Every place where a write can stop: at once, inside a small file, inside a big one.
@@ -193,6 +191,7 @@ fn killed_register(sb: &Sandbox, env: &str, content: &str, after: Duration, on_c
     let before = state(sb);
     let mut child = Command::new(BIN)
         .args(["register", "web", env, "--path", &path, "-f"])
+        .args(describe_args(content))
         .envs(sb.envs(PASS))
         .stdin(Stdio::null())
         .stdout(Stdio::null())

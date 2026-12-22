@@ -51,13 +51,18 @@ fn assert_untouched(sb: &Sandbox, old: &BTreeMap<PathBuf, Vec<u8>>) {
 /// The user must learn that the env files have to be registered again.
 #[track_caller]
 fn assert_explained(out: &Output) {
-    let text = text(out).to_lowercase();
+    assert_text_explains(&text(out));
+}
+
+#[track_caller]
+fn assert_text_explains(text: &str) {
+    let text = text.to_lowercase();
     assert!(
         text.contains("regist")
             && ["again", "re-regist", "reregist"]
                 .iter()
                 .any(|w| text.contains(w)),
-        "doesn't say to register the env files again: {out:?}"
+        "doesn't say to register the env files again: {text:?}"
     );
 }
 
@@ -65,8 +70,7 @@ fn assert_explained(out: &Output) {
 fn old_entries_are_not_opened_but_explained() {
     let (sb, old) = old_vault();
     for args in [
-        &["show", "web", "dev"][..],
-        &["set", "web", "dev", "-f"],
+        &["set", "web", "dev", "-f"][..],
         &["rm", "web", "dev", "-f"],
     ] {
         let out = sb.run(PASS, args);
@@ -74,12 +78,21 @@ fn old_entries_are_not_opened_but_explained() {
         assert_explained(&out);
         assert_untouched(&sb, &old);
     }
+    // `show` only works at a terminal.
+    #[cfg(target_os = "linux")]
+    {
+        let (shown, printed) = terminal::show(&sb, PASS, "web", "dev");
+        assert!(!shown, "show succeeded: {printed}");
+        assert_text_explains(&printed);
+        assert_untouched(&sb, &old);
+    }
 }
 
+/// `list` has nothing to unlock there.
 #[test]
 fn list_explains_an_old_vault_without_a_passphrase() {
     let (sb, old) = old_vault();
-    assert_explained(&sb.list());
+    assert_explained(&sb.list_locked());
     assert_untouched(&sb, &old);
 }
 
@@ -88,7 +101,7 @@ fn iroh_data_alone_marks_an_old_vault() {
     let (sb, mut old) = old_vault();
     fs::remove_file(sb.vault().join("manifest.json")).unwrap();
     old.remove(&PathBuf::from("manifest.json"));
-    assert_explained(&sb.list());
+    assert_explained(&sb.list_locked());
     assert_untouched(&sb, &old);
 }
 
