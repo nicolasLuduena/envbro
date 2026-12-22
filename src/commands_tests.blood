@@ -149,3 +149,34 @@ test "missing passphrase errors cleanly" {
         assert std.sys.Stdio.Capture.stderr_text()?.contains("ENVBRO_PASSPHRASE is not set")
     }
 }
+
+test "skill prints and installs SKILL.md without passphrase" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Random.Fixed,
+        std.sys.Process.Test,
+    } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+
+        // Prints skill document to stdout without needing a passphrase
+        assert run_cli(["skill"], cli_test_kdf()) == 0
+        let doc = std.sys.Stdio.Capture.stdout_text()?
+        assert doc.contains("name: envbro")
+        assert doc.contains("envbro run")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Installs to default ~/.agents/skills/envbro/SKILL.md
+        assert run_cli(["skill", "install"], cli_test_kdf()) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("/home/tester/.agents/skills/envbro/SKILL.md")
+        let written = std.sys.Fs.read_text("/home/tester/.agents/skills/envbro/SKILL.md")?
+        assert written.contains("name: envbro")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Installs to custom directory
+        assert run_cli(["skill", "install", "/custom/skills"], cli_test_kdf()) == 0
+        let custom = std.sys.Fs.read_text("/custom/skills/envbro/SKILL.md")?
+        assert custom.contains("envbro find")
+    }
+}

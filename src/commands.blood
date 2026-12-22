@@ -58,8 +58,87 @@ Commands:
   envbro passphrase [--new <PASSPHRASE>]
       Re-encrypt the vault with a new passphrase (from --new or ENVBRO_NEW_PASSPHRASE).
 
+  envbro skill [install [DIR]]
+      Print the agent SKILL.md to stdout, or install it to ~/.agents/skills/envbro/SKILL.md
+      (or <DIR>/envbro/SKILL.md).
+
   envbro help
       Show this guide.
+"""
+
+priv const SKILL_DOC: str = """
+---
+name: envbro
+description: Finds secrets in the user's encrypted envbro vault and runs commands with them (or retrieves them when explicitly needed). Use whenever a task needs an API key, token, wallet mnemonic, RPC URL, or credential before asking the user or searching files.
+---
+
+# envbro
+
+`envbro` stores the user's secrets in an encrypted local vault (`$$ENVBRO_VAULT`, else `$$XDG_DATA_HOME/envbro/vault.json`, else `~/.local/share/envbro/vault.json`).
+
+Secrets are organized as `<project>/<environment>` groups, each containing `KEY=value` entries plus searchable metadata (`description`, `account`, `access`, `where`).
+
+## 1. Find what is stored (never prints values)
+
+Search by keywords describing what you need, or run without words to list every stored key:
+
+```sh
+envbro find github issues
+envbro find --json
+envbro list
+```
+
+Pick the key with the least privilege that fits (`for`, `account`, `access`, `where`). Never use keys marked `personal` for automated tests or spikes unless the user explicitly asks.
+
+## 2. Use secrets safely with `envbro run`
+
+Prefer running commands through `envbro run` so the raw values stay out of chat transcripts and command arguments:
+
+```sh
+envbro run github/triage -- gh issue list
+envbro run via-xreserve/preprod -- npx tsx src/preflight.ts
+```
+
+- Every key in `<project>/<env>` is injected into the child process's environment.
+- `ENVBRO_PASSPHRASE` is automatically stripped from the child environment.
+- Any secret value (4+ chars) printed to stdout or stderr is masked as `***`.
+- To reference a variable inside a shell snippet, use single quotes so your outer shell does not expand it early:
+  ```sh
+  envbro run github/triage -- sh -c 'curl -H "Authorization: Bearer $$GITHUB_TOKEN" https://api.github.com/user'
+  ```
+
+## 3. Direct retrieval (only when actually needed)
+
+- `envbro get <project>/<env> <KEY>` — prints one raw value to stdout.
+- `envbro show <project>/<env>` — prints all `KEY=value` pairs for a group.
+- `envbro set <project>/<env> [FILE] [--force]` — writes a `.env` file (default `.env`).
+
+Use these only when a tool genuinely requires a `.env` file on disk or the user asks for the value directly. Avoid printing raw secrets into chat.
+
+## 4. Store or update secrets
+
+Pipe values on stdin so they stay out of shell history and arguments, and always add clear metadata so future agents can find them:
+
+```sh
+envbro add github/triage GITHUB_TOKEN \\
+  --description "triage github issues" \\
+  --account myuser \\
+  --access "issues:write" \\
+  --where "github.com" < token.txt
+```
+
+- Import a whole `.env` file: `envbro register <project>/<env> [FILE] [--force]` (use `-` for stdin).
+- Update metadata later: `envbro describe <project>/<env> <KEY> --description "..."`.
+- Delete a key or group: `envbro rm <project>/<env> [KEY]`.
+- Pass `--force` only when overwriting is intentional.
+
+## 5. Passphrase handling
+
+`envbro` reads the vault passphrase from `ENVBRO_PASSPHRASE`.
+
+- If `ENVBRO_PASSPHRASE` is not set or fails with `Wrong passphrase`, stop and ask the user for it (in T3 Code, call `request_secret` with `delivery: "file"` so the passphrase stays out of chat).
+- Never guess, log, or print `ENVBRO_PASSPHRASE`.
+- Never put secret values inside `--description`, `--account`, `--access`, or `--where`.
 """
 
 priv fn write_stdout(s: str) needs { std.sys.Stdio } fails { EnvbroError } {
@@ -607,6 +686,36 @@ priv fn cmd_run(
     exit_to_code(output.status)
 }
 
+priv fn cmd_skill(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { EnvbroError } {
+    if args.len() == 1 {
+        write_stdout(SKILL_DOC)?
+        return
+    }
+    if args[1] != "install" || args.len() > 3 {
+        fail err("Usage: envbro skill [install [DIR]]")
+    }
+    let base_dir = if args.len() == 3 {
+        args[2].clone()
+    } else if std.sys.Env.var("HOME") is .Some(home) {
+        let trimmed = home.trim()
+        if trimmed.is_empty() {
+            fail err("HOME is empty; pass a directory: envbro skill install <DIR>")
+        }
+        std.path.join(std.path.join(trimmed, ".agents"), "skills")
+    } else {
+        fail err("HOME is not set; pass a directory: envbro skill install <DIR>")
+    }
+    let skill_dir = std.path.join(base_dir, "envbro")
+    let skill_path = std.path.join(skill_dir, "SKILL.md")
+    try {
+        std.sys.Fs.make_dir_all(skill_dir)?
+        std.sys.Fs.write(skill_path, std.bytes.of_str(SKILL_DOC))?
+    } catch {
+        std.sys.IoError { .. } => fail err("Failed to write skill file at '$skill_path'"),
+    }
+    write_stdout("Installed envbro skill to $skill_path\n")?
+}
+
 pub fn run_cli(
     args: Vec<str>,
     kdf: KdfParams,
@@ -652,6 +761,9 @@ pub fn run_cli(
                 0u8
             } else if sub == "passphrase" {
                 cmd_passphrase(args, kdf)?
+                0u8
+            } else if sub == "skill" {
+                cmd_skill(args)?
                 0u8
             } else if sub == "run" {
                 cmd_run(args)?

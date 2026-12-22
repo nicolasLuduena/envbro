@@ -7,9 +7,13 @@ Store throwaway or everyday API keys once under `<project>/<environment>` with s
 > [!NOTE]
 > `envbro` uses Blood's built-in `std.crypto` (Argon2id + AES-256-GCM + linear `Secret<T>`), which is early pre-alpha and unaudited. Best suited for local dev keys and agent workflows.
 
-## Build & install
+## Install
 
-Requires [Blood](https://github.com/anomalyco/blood) and Clang 16+ on Linux (or Xcode Command Line Tools on macOS):
+```sh
+curl -fsSL https://raw.githubusercontent.com/nicolasLuduena/envbro/main/install.sh | sh
+```
+
+Or build from source with [Blood](https://github.com/anomalyco/blood) (requires Clang 16+ on Linux or Xcode Command Line Tools on macOS):
 
 ```sh
 blood check
@@ -18,7 +22,12 @@ blood test
 blood build envbro.main -o ./envbro
 ```
 
-Optionally copy `./envbro` onto your `PATH` (e.g. `~/.local/bin/envbro`).
+To teach your coding agents how to use `envbro`:
+
+```sh
+envbro skill            # print the agent SKILL.md to stdout
+envbro skill install    # install to ~/.agents/skills/envbro/SKILL.md
+```
 
 ## Quick start
 
@@ -71,6 +80,7 @@ envbro run github/triage -- gh issue list
 | `envbro rm <proj>/<env> [KEY]` | Remove a key or an entire `<proj>/<env>` group |
 | `envbro run <proj>/<env> -- <cmd...>` | Run `<cmd>` with the group's keys in its env (`ENVBRO_PASSPHRASE` stripped) and output masked |
 | `envbro passphrase [--new PASS]` | Re-encrypt the vault with a new passphrase (`--new` or `ENVBRO_NEW_PASSPHRASE`) |
+| `envbro skill [install [DIR]]` | Print the agent `SKILL.md` to stdout, or install it to `~/.agents/skills/envbro/SKILL.md` |
 | `envbro help` | Print the agent & human usage guide |
 
 ## Environment variables
