@@ -425,15 +425,61 @@ fn tampered(pass: &Value, key: &Value) -> Vec<(&'static str, Vec<Value>)> {
             "copies of both",
             vec![pass(of_pass), key(of_key), key(of_pass), pass(of_key)],
         ),
+        ("deleted recovery key", vec![pass(of_pass)]),
+        ("deleted, but still marked", vec![pass(of_key)]),
     ]
 }
 
+/// Whether `passphrase` told the user that no recovery key works any more: before the question for
+/// the new passphrase, where the user can still stop. `kept` is what it prints when the recovery key
+/// stays, so whatever it says about it there is false now. How either is said is left open.
+fn says_it_is_gone(printed: &str, kept: &str) -> bool {
+    fn about_it(printed: &str) -> Vec<String> {
+        plain(printed)
+            .to_lowercase()
+            .split(['\r', '\n'])
+            .filter(|line| line.contains("recovery key"))
+            // The time in a log is never the same.
+            .map(|line| line.trim().replace(|c: char| c.is_ascii_digit(), ""))
+            .collect()
+    }
+    let kept = about_it(kept);
+    let is_true = |line: &String| !kept.contains(line);
+    let printed = plain(printed);
+    let (before, _) = printed.split_once("New passphrase").unwrap();
+    about_it(before).iter().any(is_true) && about_it(&printed).iter().all(is_true)
+}
+
+#[test]
+fn the_tests_notice_a_false_word_about_the_recovery_key() {
+    let ask = "Current passphrase: \r\n";
+    let new = "New passphrase: \r\nRepeat the passphrase: \r\n";
+    let log = |second| format!("\x1b[2m2026-12-22T10:00:0{second}Z\x1b[0m INFO ");
+    let stays = "The recovery key stays the same.\r\n";
+    let gone = "Warning: the recovery key stops working.\r\n";
+    let kept = &format!("{ask}{new}{}{stays}", log(1));
+    let says = |printed: String| says_it_is_gone(&printed, kept);
+
+    assert!(says(format!("{ask}{gone}{new}Changed.\r\n")));
+    // It says that the key stays, whether it warns as well or not, and whenever it says so.
+    assert!(!says(format!("{ask}{new}{}{stays}", log(2))));
+    assert!(!says(format!("{ask}{gone}{new}{}{stays}", log(2))));
+    assert!(!says(format!("{ask}{}{stays}{new}", log(2))));
+    // It says nothing, or too late.
+    assert!(!says(format!("{ask}{new}")));
+    assert!(!says(format!("{ask}{new}{gone}")));
+}
+
 /// A sealed key that the user thinks is gone has to be gone, or somebody could give it back its
-/// place later. The new passphrase works in any case.
+/// place later. The new passphrase works in any case, and nobody is left without a recovery key and
+/// without a word about it.
 #[test]
 fn tampered_marks_do_not_keep_an_old_key() {
     let (vault, key) = &vault();
     let (sealed_pass, sealed_key) = &both_sealed_keys(vault, PASS);
+    let untouched = copy(vault);
+    let kept = &passphrase(PASS, NEW).succeed(&untouched).printed;
+    assert!(recovers(&untouched, key));
     thread::scope(|scope| {
         for (what, keys) in tampered(sealed_pass, sealed_key) {
             scope.spawn(move || {
@@ -446,7 +492,7 @@ fn tampered_marks_do_not_keep_an_old_key() {
                 assert_gone(&sb, &[sealed_pass]);
                 assert_opens_all(&sb, NEW, &ENTRIES);
                 assert_opens_none(&sb, PASS, &ENTRIES);
-                let says_so = done.printed.to_lowercase().contains("recovery key");
+                let says_so = says_it_is_gone(&done.printed, kept);
                 assert!(says_so || recovers(&sb, key), "{what}: {}", done.printed);
 
                 let sb = copy(&tampered);
