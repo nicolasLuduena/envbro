@@ -64,3 +64,18 @@ fn a_project_to_list_may_look_like_an_option() {
 fn plain(error: &str) -> String {
     console::strip_ansi_codes(error).into_owned()
 }
+
+#[cfg(unix)]
+#[test]
+fn the_help_of_a_command_that_is_not_valid_unicode_names_it() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let sb = Sandbox::new();
+    let mut cmd = assert_cmd::Command::new(BIN);
+    cmd.arg("help").arg(OsStr::from_bytes(b"zebra\xff"));
+    let out = sb.finish(cmd, PASS, &sb.vault());
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert!(error.contains(r"zebra\u{fffd}"), "{error:?}");
+}

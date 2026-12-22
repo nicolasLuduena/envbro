@@ -19,6 +19,8 @@ use zeroize::Zeroizing;
 
 /// What Linux allows for `KEY=value` and the NUL at its end.
 const MAX_VARIABLE_LEN: usize = 128 * 1024;
+/// The guide for agents, with the header of a skill file. `tests/guide.rs` runs its commands.
+const SKILL: &str = include_str!("guide.md");
 
 pub struct RegisterArgs<'a> {
     pub project: &'a str,
@@ -311,11 +313,7 @@ pub fn find(args: FindArgs<'_>, vault: Option<&UnlockedVault>) -> Result<()> {
             .collect();
         keys.join("\n")
     };
-    match std::io::stdout().write_all(text.as_bytes()) {
-        // As in `envbro find | head`.
-        Err(e) if e.kind() == ErrorKind::BrokenPipe => {}
-        printed => printed?,
-    }
+    print(&text)?;
     if found.is_empty() {
         tell("No keys found");
     }
@@ -332,6 +330,22 @@ pub fn find(args: FindArgs<'_>, vault: Option<&UnlockedVault>) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Prints the guide for agents, or a skill file with it.
+pub fn help(skill: bool) -> Result<()> {
+    let (_, guide) = SKILL
+        .split_once("\n---\n\n")
+        .context("The guide has no skill header")?;
+    print(if skill { SKILL } else { guide })
+}
+
+/// It is fine if nobody reads all of it, as in `envbro find | head`.
+fn print(text: &str) -> Result<()> {
+    match std::io::stdout().write_all(text.as_bytes()) {
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
+        printed => Ok(printed?),
+    }
 }
 
 /// Explains why an entry seems to have no keys, unless that is true. In a vault from an older envbro
@@ -612,6 +626,13 @@ fn read_value(key: &Key) -> Result<Zeroizing<String>> {
         || anyhow!("The value is longer than {max_len} bytes, the most that {key} can have");
     let stdin = std::io::stdin();
     let mut value = if stdin.is_terminal() {
+        // Where the question would go.
+        if !std::io::stderr().is_terminal() {
+            bail!(
+                "Can't ask for the value of {key}, because stderr is not a terminal. Give it on \
+                 stdin"
+            );
+        }
         let prompt = Password::new().with_prompt(format!("Value of {key}"));
         Zeroizing::new(prompt.interact()?)
     } else {

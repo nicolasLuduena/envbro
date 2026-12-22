@@ -59,3 +59,38 @@ fn log_settings_do_not_hide_an_old_vault() {
         assert!(text(&out).contains("again"), "{out:?}");
     }
 }
+
+/// Not as if it was missing, and without repeating what may be nearly the right one.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_passphrase_that_is_not_valid_unicode_is_an_error_of_its_own() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use support::terminal::Terminal;
+
+    let sb = Sandbox::new();
+    sb.register("web", "dev", "A=1");
+    let pass = OsStr::from_bytes(b"pass-canary\xff");
+
+    let check = |code: Option<i32>, printed: String| {
+        assert_eq!(code, Some(1), "{printed:?}");
+        let error = "ENVBRO_PASSPHRASE is not valid UTF-8";
+        assert!(printed.contains(error), "{printed:?}");
+        assert!(!printed.contains("canary"), "{printed:?}");
+    };
+
+    let out = assert_cmd::Command::new(support::BIN)
+        .arg("find")
+        .envs(sb.envs(PASS))
+        .env("ENVBRO_PASSPHRASE", pass)
+        .output()
+        .unwrap();
+    check(out.status.code(), text(&out));
+
+    // At a terminal it doesn't ask for another one either.
+    let mut terminal = Terminal::start_with(&sb, Some(PASS), &sb.vault(), &["find"], |cmd| {
+        cmd.env("ENVBRO_PASSPHRASE", pass);
+    });
+    let (status, printed) = terminal.exit();
+    check(status.code(), printed);
+}
