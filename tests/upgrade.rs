@@ -372,76 +372,83 @@ fn a_vault_with_a_genuine_invalid_name_is_not_upgraded() {
 /// Not even a file that seems to be damaged: it may be one that is still being synced.
 #[test]
 fn an_old_vault_that_is_not_upgraded_keeps_every_file() {
-    for state in ["unreadable", "damaged", "missing"] {
-        for valid_name in [true, false] {
-            let sb = old_vault();
-            let id = add_misnamed(&sb);
-            let mut entry = sb.vault().join("entries").join(id);
-            if valid_name {
-                // Not next to an invalid name, which would keep the vault from being upgraded.
-                fs::remove_file(&entry).unwrap();
-                let mut json = vault_json(&sb);
-                json["projects"].as_object_mut().unwrap().remove("my app");
-                write_vault_json(&sb, &json);
-                // web/prod
-                entry = sb.vault().join("entries/2da9bc4a6b483c1963a4e6efd5e37d8e");
+    std::thread::scope(|s| {
+        for state in ["unreadable", "damaged", "missing"] {
+            for valid_name in [true, false] {
+                s.spawn(move || assert_keeps_every_file(state, valid_name));
             }
-            // Those that are lost don't keep the vault from being upgraded, but this one does.
-            let mut unreadable = vec![sb.vault().join(STAGING)];
-            match state {
-                "unreadable" => unreadable = vec![entry],
-                "damaged" => fs::write(entry, "garbage").unwrap(),
-                _ => fs::remove_file(entry).unwrap(),
-            }
-            let mode = |mode| {
-                for file in &unreadable {
-                    fs::set_permissions(file, fs::Permissions::from_mode(mode)).unwrap();
-                }
-            };
-            let before = snapshot(&sb.vault());
-            mode(0o000);
-            if fs::read(&unreadable[0]).is_ok() {
-                eprintln!("skipped, because root can read every file");
-                return;
-            }
-
-            let new = sb.source("NEW_KEY=1\n");
-            for (args, works) in [
-                (&["list"][..], true),
-                (&["find"], true),
-                (&["run", "web/dev", "--", "true"], true),
-                (&["add", "web/dev", "NEW", "--description", "x"], false),
-                (&["add", "web/new", "NEW", "--description", "x"], false),
-                (
-                    &["describe", "web/dev", "API_KEY", "--description", "x"],
-                    false,
-                ),
-                (&["rm", "web", "dev", "--force"], false),
-                (
-                    &[
-                        "register",
-                        "web",
-                        "new",
-                        "--path",
-                        &new,
-                        "--describe",
-                        "NEW_KEY=x",
-                    ],
-                    false,
-                ),
-                (&["list"], true),
-            ] {
-                let out = sb.feed(PASS, args, "x");
-                let case = format!("{state}, valid name {valid_name}, {args:?}");
-                assert_eq!(out.status.success(), works, "{case}: {out:?}");
-                mode(0o600);
-                let after = snapshot(&sb.vault());
-                mode(0o000);
-                assert!(after == before, "{case}: {:?}", after.keys());
-            }
-            mode(0o600);
         }
+    });
+}
+
+#[track_caller]
+fn assert_keeps_every_file(state: &str, valid_name: bool) {
+    let sb = old_vault();
+    let id = add_misnamed(&sb);
+    let mut entry = sb.vault().join("entries").join(id);
+    if valid_name {
+        // Not next to an invalid name, which would keep the vault from being upgraded.
+        fs::remove_file(&entry).unwrap();
+        let mut json = vault_json(&sb);
+        json["projects"].as_object_mut().unwrap().remove("my app");
+        write_vault_json(&sb, &json);
+        // web/prod
+        entry = sb.vault().join("entries/2da9bc4a6b483c1963a4e6efd5e37d8e");
     }
+    // Those that are lost don't keep the vault from being upgraded, but this one does.
+    let mut unreadable = vec![sb.vault().join(STAGING)];
+    match state {
+        "unreadable" => unreadable = vec![entry],
+        "damaged" => fs::write(entry, "garbage").unwrap(),
+        _ => fs::remove_file(entry).unwrap(),
+    }
+    let mode = |mode| {
+        for file in &unreadable {
+            fs::set_permissions(file, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    let before = snapshot(&sb.vault());
+    mode(0o000);
+    if fs::read(&unreadable[0]).is_ok() {
+        eprintln!("skipped, because root can read every file");
+        return;
+    }
+
+    let new = sb.source("NEW_KEY=1\n");
+    for (args, works) in [
+        (&["list"][..], true),
+        (&["find"], true),
+        (&["run", "web/dev", "--", "true"], true),
+        (&["add", "web/dev", "NEW", "--description", "x"], false),
+        (&["add", "web/new", "NEW", "--description", "x"], false),
+        (
+            &["describe", "web/dev", "API_KEY", "--description", "x"],
+            false,
+        ),
+        (&["rm", "web", "dev", "--force"], false),
+        (
+            &[
+                "register",
+                "web",
+                "new",
+                "--path",
+                &new,
+                "--describe",
+                "NEW_KEY=x",
+            ],
+            false,
+        ),
+        (&["list"], true),
+    ] {
+        let out = sb.feed(PASS, args, "x");
+        let case = format!("{state}, valid name {valid_name}, {args:?}");
+        assert_eq!(out.status.success(), works, "{case}: {out:?}");
+        mode(0o600);
+        let after = snapshot(&sb.vault());
+        mode(0o000);
+        assert!(after == before, "{case}: {:?}", after.keys());
+    }
+    mode(0o600);
 }
 
 #[test]
