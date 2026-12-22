@@ -96,12 +96,16 @@ struct OpenedIndex {
     sealed_keys: Vec<SealedKey>,
     /// Entries of a version 1 vault whose keys may only become known later.
     unread: Vec<Unread>,
+    /// The files of genuine entries of a version 1 vault whose names aren't valid any more.
+    misnamed: Vec<PathBuf>,
 }
 
 struct Unread {
     project: String,
     env: String,
     id: String,
+    /// If not, somebody may have made it up, and the entry isn't in the index.
+    has_valid_name: bool,
     error: Error,
 }
 
@@ -522,9 +526,10 @@ impl UnlockedVault {
             mut index,
             sealed_keys,
             unread,
+            misnamed,
         } = self.load_index()?;
         let result = change(&mut index)
-            .and_then(|()| check_nothing_is_lost(&index, unread))
+            .and_then(|()| check_nothing_is_lost(&index, unread, &misnamed))
             .and_then(|()| self.save(&index, sealed_keys));
         // Also after a failure, which may be about a full disk.
         if let Err(e) = self.remove_leftovers() {
@@ -565,6 +570,7 @@ impl UnlockedVault {
                     index,
                     sealed_keys: keys,
                     unread: vec![],
+                    misnamed: vec![],
                 }
             }
             LockedVault::V1(file) if Some(&file.key) == self.v1_key.as_ref() => {
@@ -580,10 +586,11 @@ impl UnlockedVault {
     }
 
     /// Finds out which keys the entries have. The names may be made up, but then the entries don't
-    /// open.
+    /// open. Invalid ones could be messages to an agent, so only genuine ones get any further.
     fn convert_v1(&self, file: VaultFileV1) -> OpenedIndex {
         let mut index = Index::default();
         let mut unread = vec![];
+        let mut misnamed = vec![];
         for (project, envs) in file.projects {
             for (env, EntryRefV1 { filename, id }) in envs {
                 let mut entry = EntryRef {
@@ -591,21 +598,33 @@ impl UnlockedVault {
                     id,
                     keys: Keys::new(),
                 };
+                let has_valid_name = project.parse::<Name>().is_ok() && env.parse::<Name>().is_ok();
                 match self.read_keys(&project, &env, &entry) {
-                    Ok(keys) => entry.keys = keys,
+                    Ok(keys) => {
+                        entry.keys = keys;
+                        if !has_valid_name {
+                            misnamed.push(self.entry_path(&entry.id));
+                        }
+                    }
                     Err(e) if e.is::<LostEntry>() => {
-                        // No command takes such a name, and it could be a message to an agent.
-                        if project.parse::<Name>().is_err() || env.parse::<Name>().is_err() {
-                            warn!("Ignored an entry with an invalid name that doesn't open");
+                        if !has_valid_name {
+                            let id = &entry.id;
+                            warn!("Ignored entry {id}, which has an invalid name and doesn't open");
                             continue;
                         }
                     }
-                    Err(error) => unread.push(Unread {
-                        project: project.clone(),
-                        env: env.clone(),
-                        id: entry.id.clone(),
-                        error,
-                    }),
+                    Err(error) => {
+                        unread.push(Unread {
+                            project: project.clone(),
+                            env: env.clone(),
+                            id: entry.id.clone(),
+                            has_valid_name,
+                            error,
+                        });
+                        if !has_valid_name {
+                            continue;
+                        }
+                    }
                 }
                 let envs = index.projects.entry(project.clone()).or_default();
                 envs.insert(env, entry);
@@ -615,7 +634,12 @@ impl UnlockedVault {
             index,
             sealed_keys: self.sealed_keys.clone(),
             unread,
+            misnamed,
         }
+    }
+
+    fn entry_path(&self, id: &str) -> PathBuf {
+        self.vault.root.join(ENTRIES_DIR).join(id)
     }
 
     /// The keys that the file of an entry has. None if it isn't an env file, which was possible in
@@ -644,7 +668,7 @@ impl UnlockedVault {
             name: format!("{}/{}", escape(project), escape(env)),
         };
         self.vault.entries_dir()?;
-        let path = self.vault.root.join(ENTRIES_DIR).join(id);
+        let path = self.entry_path(id);
         let encrypted = match read_file(&path) {
             Err(e) if e.kind() == ErrorKind::NotFound => Err(e).with_context(lost)?,
             read => read.with_context(|| format!("Failed to read {}", path.display()))?,
@@ -707,26 +731,35 @@ impl UnlockedVault {
     }
 }
 
-/// Fails if the index still has one of these entries, because it would be saved without its keys.
-fn check_nothing_is_lost(index: &Index, unread: Vec<Unread>) -> Result<()> {
-    for Unread {
-        project,
-        env,
-        id,
-        error,
-    } in unread
-    {
-        if index
-            .get(&project, &env)
-            .is_some_and(|entry| entry.id == id)
-        {
-            let (project, env) = (escape(&project), escape(&env));
-            return Err(error.context(format!(
-                "Nothing was changed, because this vault is from an older envbro and not all of it \
-                 can be read. Make {project}/{env} readable, or give it up with \
-                 `envbro rm {project} {env} --force`"
-            )));
-        }
+/// Fails if saving the index of a version 1 vault would lose something. The error names files, and no
+/// entries: somebody without the passphrase may have made those up.
+fn check_nothing_is_lost(
+    index: &Index,
+    mut unread: Vec<Unread>,
+    misnamed: &[PathBuf],
+) -> Result<()> {
+    // The others were just replaced or removed.
+    unread.retain(|u| {
+        let entry = index.get(&u.project, &u.env);
+        !u.has_valid_name || entry.is_some_and(|entry| entry.id == u.id)
+    });
+    if !unread.is_empty() {
+        let errors: Vec<_> = unread.iter().map(|u| format!("{:#}", u.error)).collect();
+        bail!(
+            "Nothing was changed, because this vault is from an older envbro and some of its \
+             files can't be read. Make them readable, or delete them to give up what they hold: {}",
+            errors.join("; ")
+        );
+    }
+    if !misnamed.is_empty() {
+        let files: Vec<_> = misnamed.iter().map(|f| f.display().to_string()).collect();
+        bail!(
+            "Nothing was changed, because this vault is from an older envbro and has entries with \
+             names that aren't valid any more. Use the older envbro to register them under \
+             another name and to remove them under the old one. `envbro list` shows the names, \
+             and these are the files: {}",
+            files.join("; ")
+        );
     }
     Ok(())
 }

@@ -145,7 +145,7 @@ fn words_can_be_given_in_one_argument() {
 #[test]
 fn a_line_that_may_be_the_end_of_a_value_is_not_printed() {
     let sb = Sandbox::new();
-    for end in ["c2VjcmV0dmFsdWU==", "c2VjcmV0dmFsdWU="] {
+    for end in ["c2VjcmV0dmFsdWU==", "c2VjcmV0dmFsdWU=", "c2Vj-mV0dmF_dWU="] {
         let path = sb.source(&format!("KEY=abcd\n{end}\n"));
         let out = sb.run(PASS, &["register", "web", "dev", "--path", &path]);
         assert!(!out.status.success(), "{out:?}");
@@ -230,7 +230,8 @@ mod at_a_terminal {
     #[test]
     fn a_suggestion_that_is_accepted_is_stored_as_it_was() {
         let sb = Sandbox::new();
-        let suggested = "cafe\u{301} \u{1f469}\u{200d}\u{1f4bb}";
+        // The line break is shown as the `\n` that is there as well.
+        let suggested = "cafe\u{301} \u{1f469}\u{200d}\u{1f4bb} C:\\new\nline";
         let args = ["add", "web/dev", "KEY", "--description", suggested];
         let mut terminal = Terminal::start(&sb, Some(PASS), &sb.vault(), &args);
         assert!(terminal.waits());

@@ -251,6 +251,48 @@ fn a_shutdown_in_the_background_has_time_to_finish() {
     assert_eq!(wait(&mut child).code(), Some(5));
 }
 
+/// `kill -TERM -- -<group>`, as `timeout` and service managers do. The command may be gone before
+/// envbro handles its own copy, so here envbro is stopped for that long.
+#[test]
+fn a_signal_for_the_whole_group_counts_once() {
+    use std::os::unix::process::CommandExt;
+    let sb = sandbox();
+    let script = "trap 'exit 5' TERM INT; (trap '' TERM INT; echo ready; sleep 2; echo saved) & \
+                  wait";
+    for name in ["-TERM", "-INT"] {
+        let mut child = Command::new(BIN)
+            .args(["run", "web/dev", "--", "sh", "-c", script])
+            .envs(sb.envs(PASS))
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut text = String::new();
+        output.read_line(&mut text).unwrap();
+        signal("-STOP", child.id());
+        let group = format!("-{}", child.id());
+        let kill = Command::new("kill").args([name, "--", &group]).status();
+        assert!(kill.unwrap().success());
+        assert!(still_runs(&mut child));
+        signal("-CONT", child.id());
+        output.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "ready\nsaved\n", "{name}");
+        assert_eq!(wait(&mut child).code(), Some(5), "{name}");
+    }
+}
+
+#[test]
+fn a_shutdown_that_takes_too_long_is_no_success() {
+    let sb = sandbox();
+    let script = "trap 'exit 0' TERM; (trap '' TERM; echo ready; sleep 8; echo late) & wait";
+    let mut child = start(&sb, script);
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    output.read_line(&mut String::new()).unwrap();
+    signal("-TERM", child.id());
+    assert_eq!(wait(&mut child).code(), Some(143));
+}
+
 /// Such as the pipe of a parent that runs an event loop.
 #[test]
 fn a_stdout_that_does_not_block_gets_everything() {

@@ -31,7 +31,11 @@ impl Patterns {
             if value.trim().is_empty() {
                 continue;
             }
-            found.extend([true, false].map(|unicode| quoted(value, unicode)));
+            // Which characters are printable depends on the locale: all, those that Unicode has as
+            // printable, or only ASCII.
+            found.push(quoted(value, |_| true));
+            found.push(quoted(value, |c| escaped(c).is_none()));
+            found.push(quoted(value, |_| false));
             // At the start, a line break would hold back the end of every line.
             let value = value.trim_start_matches(['\r', '\n']);
             // A terminal ends lines with CRLF, whatever the command wrote.
@@ -68,17 +72,17 @@ impl Patterns {
 }
 
 /// What GNU coreutils such as `printenv` print between the outer quotes if stdout is a terminal, so
-/// that a shell can read it. In some locales, characters outside of ASCII are not printable.
-fn quoted(value: &str, unicode: bool) -> String {
+/// that a shell can read it. `printable` is about characters outside of ASCII.
+fn quoted(value: &str, printable: fn(char) -> bool) -> String {
     let mut quoted = String::new();
     // Inside of `$'...'`, which has the escapes.
     let mut escaping = false;
     for c in value.chars() {
-        let printable = c == ' ' || c.is_ascii_graphic() || (unicode && !c.is_control());
+        let as_it_is = !c.is_control() && (c.is_ascii() || printable(c));
         if c == '\'' {
             quoted += r"'\''";
             escaping = false;
-        } else if printable {
+        } else if as_it_is {
             if escaping {
                 quoted += "''";
                 escaping = false;
@@ -291,6 +295,9 @@ mod tests {
         assert_eq!(mask(&["it's-\"hunter2"], text), "A='***'");
         let text = r"A=''$'\t\033''hunter2'$'\303\261' B='it'";
         assert_eq!(mask(&["\t\x1bhunter2ñ"], text), "A='***' B='it'");
+        // Not printable in any locale: a line separator, and one that doesn't exist.
+        let text = r"A='hunter2é'$'\342\200\250\315\270''x'";
+        assert_eq!(mask(&["hunter2é\u{2028}\u{378}x"], text), "A='***'");
         // Quoted in another way.
         let text = r#"A='it'"'"'s-"hunter2'"#;
         assert_eq!(mask(&["it's-\"hunter2"], text), r#"A='it'"'"'***'"#);

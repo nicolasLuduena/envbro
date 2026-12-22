@@ -587,9 +587,10 @@ fn check_description(key: &Key, change: &InfoChange, old: Option<&KeyInfo>) -> R
 
 /// The person can take the suggestion as it is or change it.
 fn ask_description(key: &Key, suggested: &str) -> Result<String> {
+    let shown = escape(suggested);
     let description: String = Input::with_theme(&ColorfulTheme::default())
         .with_prompt(format!("What is {key} for?"))
-        .with_initial_text(escape(suggested))
+        .with_initial_text(&shown)
         .validate_with(|text: &String| {
             if text.trim().is_empty() {
                 return Err("Say what the key is for, so that it can be found");
@@ -597,6 +598,9 @@ fn ask_description(key: &Key, suggested: &str) -> Result<String> {
             Ok(())
         })
         .interact_text()?;
+    if description == shown {
+        return Ok(suggested.to_owned());
+    }
     // The person didn't escape them.
     Ok(unescape(&description, suggested))
 }

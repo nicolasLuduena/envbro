@@ -80,10 +80,20 @@ pub fn run(command: &[OsString], variables: &[(String, String)]) -> Result<u8> {
     };
     let mut raw = at_terminal.then(RawMode::start).transpose()?;
 
+    // Whether the command may have ended without envbro knowing yet.
+    let mut look_again = false;
     loop {
-        session.wait(signals.get_read())?;
+        if !look_again {
+            session.wait(signals.get_read())?;
+        }
+        // Before the signals: if one of them went to the command as well and ended it, envbro has
+        // it by now. So only those of a later round came after the end.
+        let had_ended = session.status.is_some();
+        session.update_status()?;
+        look_again = false;
         for signal in signals.pending() {
-            session.receive(signal.si_signo, signal.si_code)?;
+            look_again |= signal.si_signo == SIGCHLD && session.status.is_none();
+            session.receive(signal.si_signo, signal.si_code, had_ended);
         }
         if session.has_stopped() {
             // Then the shell notices, and the person can use the terminal until `fg`. All of the job
@@ -93,7 +103,7 @@ pub fn run(command: &[OsString], variables: &[(String, String)]) -> Result<u8> {
             raw = Some(RawMode::start()?);
             session.go_on();
         }
-        if let Some(code) = session.finished()? {
+        if let Some(code) = session.finished() {
             return Ok(code);
         }
     }
@@ -284,25 +294,26 @@ impl Session {
         Ok(())
     }
 
-    /// Handles a signal. `code` tells who sent it.
-    fn receive(&mut self, signal: i32, code: i32) -> Result<()> {
+    /// Handles a signal. `code` tells who sent it, and `had_ended` whether the command had ended
+    /// before.
+    fn receive(&mut self, signal: i32, code: i32, had_ended: bool) {
         let passed_on = match signal {
             SIGWINCH => {
                 self.copy_size();
-                return Ok(());
+                return;
             }
             SIGHUP => Signal::HUP,
             SIGINT => Signal::INT,
             SIGQUIT => Signal::QUIT,
             SIGTERM => Signal::TERM,
-            _ => return Ok(()),
+            _ => return,
         };
         // Once it was waited for, another process may have its id.
-        self.update_status()?;
         if self.status.is_some() {
             self.ending = Some(signal);
-            self.interrupted = true;
-            return Ok(());
+            self.interrupted |= had_ended;
+            self.deadline.get_or_insert_with(|| Instant::now() + GRACE);
+            return;
         }
         // Commands often go on after a Ctrl-C.
         if matches!(signal, SIGHUP | SIGTERM) {
@@ -311,10 +322,9 @@ impl Session {
         // A terminal sends the signals of Ctrl-C and Ctrl-\ to the command as well.
         let from_process = matches!(code, libc::SI_USER | libc::SI_QUEUE);
         if matches!(signal, SIGINT | SIGQUIT) && !self.own_terminal && !from_process {
-            return Ok(());
+            return;
         }
         self.kill(passed_on);
-        Ok(())
     }
 
     fn kill(&self, signal: Signal) {
@@ -373,28 +383,27 @@ impl Session {
     }
 
     /// The exit code, once the command has ended and all of its output was passed on.
-    fn finished(&mut self) -> Result<Option<u8>> {
-        self.update_status()?;
-        let Some(status) = self.status else {
-            return Ok(None);
-        };
+    fn finished(&mut self) -> Option<u8> {
+        let status = self.status?;
         // Processes in the background may still use its output. With pipes, envbro waits for them,
         // as `| cat` would. A terminal doesn't.
         let too_late = self.deadline.is_some_and(|d| d <= Instant::now());
         if self.own_terminal || self.interrupted || too_late {
             for output in &mut self.outputs {
                 let _ = (0..MAX_READS_AT_END).try_for_each(|_| output.read().then_some(()));
+                // Exit code 0 would mean that nobody had more to print.
+                self.interrupted |= too_late && output.source.is_some();
                 output.end();
             }
         }
         let passed_on = |o: &Output| o.source.is_none() && o.pending.is_empty();
         if !self.outputs.iter().all(passed_on) {
-            return Ok(None);
+            return None;
         }
         let interrupted = self.ending.filter(|_| self.interrupted);
         let signal = interrupted.or(status.signal());
         let code = signal.map(|signal| 128 + signal).or(status.code());
-        Ok(Some(code.and_then(|c| u8::try_from(c).ok()).unwrap_or(1)))
+        Some(code.and_then(|c| u8::try_from(c).ok()).unwrap_or(1))
     }
 }
 

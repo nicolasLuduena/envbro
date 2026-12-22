@@ -20,14 +20,14 @@ impl Variable {
     }
 
     /// Whether this looks like the last line of a longer value in Base64 that lacks its quotes. Then
-    /// `key` is a part of that value.
+    /// `key` is a part of that value. A few real keys look like that too, such as an empty `ApiKeys`.
     pub fn may_be_no_key(&self) -> bool {
         let has = |is: fn(&u8) -> bool| self.key.bytes().any(|b| is(&b));
         match self.value.as_str() {
             "=" => true,
             "" => {
                 (self.key.len() + "=".len()).is_multiple_of(4)
-                    && self.key.bytes().all(|b| b.is_ascii_alphanumeric())
+                    && !self.key.contains('.')
                     && has(u8::is_ascii_lowercase)
                     && has(u8::is_ascii_uppercase)
             }
