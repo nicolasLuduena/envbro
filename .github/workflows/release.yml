@@ -151,7 +151,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           # The tag may have been moved to another commit while this one was building.
-          tagged=$(gh api "repos/$GH_REPO/commits/tags/$GITHUB_REF_NAME" --jq .sha)
+          # The full ref also resolves annotated and signed tags to their commit.
+          tagged=$(gh api "repos/$GH_REPO/commits/$GITHUB_REF" --jq .sha)
           if [ "$tagged" != "$GITHUB_SHA" ]; then
             echo "::error::$GITHUB_REF_NAME now points to $tagged, these binaries are from $GITHUB_SHA"
             exit 1
