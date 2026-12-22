@@ -68,6 +68,10 @@ View the contents of an environment file:
 envbro show <project_name> <environment>
 ```
 
+### Names
+
+Project and environment names have 1 to 64 characters: ASCII letters, digits, `.`, `_` and `-`. They can't start with `.` or `-`. envbro rejects any other name.
+
 ### Passphrase
 
 One passphrase opens the whole vault: the one you give when you register the first environment. envbro rejects any other, so a typo can't add an environment that your usual passphrase won't open.
