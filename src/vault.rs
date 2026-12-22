@@ -1,8 +1,9 @@
 //! The vault: a folder of encrypted files that several processes can use at once.
 //!
 //! ```text
-//! vault.json      the sealed vault key, once for each passphrase that opens it, and the encrypted
-//!                 index: which file holds which entry, and what is known about its keys
+//! vault.json      the vault key, sealed for the passphrase and for the recovery key if there is
+//!                 one, and the encrypted index: which file holds which entry, and what is
+//!                 known about its keys
 //! entries/<id>    one encrypted env file each, never changed once written
 //! lock            locked for the moment it takes to read or write an entry
 //! ```
@@ -12,15 +13,19 @@
 //! `entries` that `vault.json` doesn't mention is a leftover, from a replaced or removed entry or
 //! from an interrupted write.
 //!
+//! A new vault key is no exception. All entries are first written again as new files, so replacing
+//! `vault.json` is also the moment at which the old key and the old files are out of use.
+//!
 //! In version 1 the index had only names, which weren't encrypted. Unlocking such a vault upgrades
 //! it. Nothing proves that those names are genuine, so a vault can't go back to version 1: its key
 //! is sealed in another way since.
 
 use crate::env_file::{self, Variable};
-use crate::escape::escape;
+use crate::escape::{escape, tell};
 use crate::info::{InfoChange, KeyInfo};
 use crate::name::{Key, Name};
-use crate::security::{random_bytes, SealedKey, VaultKey};
+use crate::recovery::RecoveryKey;
+use crate::security::{random_bytes, SealedKey, SealedKeys, Secret, VaultKey};
 use anyhow::{anyhow, bail, Context, Error, Result};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -29,6 +34,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
+use zeroize::Zeroizing;
 
 const VAULT_FILE: &str = "vault.json";
 const VAULT_TMP_FILE: &str = "vault.json.tmp";
@@ -40,6 +46,7 @@ const FORMAT_VERSION: u32 = 2;
 const INDEX_CONTEXT: &[u8] = b"envbro index";
 /// What `set` writes when the entry didn't come from a file.
 const DEFAULT_FILENAME: &str = ".env";
+pub const NO_RECOVERY_KEY: &str = "This vault has no recovery key, so only the passphrase opens it";
 
 /// The content of `vault.json`. Saving would drop anything that this envbro doesn't know, here and
 /// in the index, so it refuses a vault that has such a thing.
@@ -47,7 +54,7 @@ const DEFAULT_FILENAME: &str = ".env";
 #[serde(deny_unknown_fields)]
 struct VaultFile {
     version: u32,
-    keys: Vec<SealedKey>,
+    keys: SealedKeys,
     #[serde(with = "hex")]
     index: Vec<u8>,
 }
@@ -93,7 +100,7 @@ struct EntryRef {
 struct OpenedIndex {
     index: Index,
     /// To save with it. Another process may have changed them since this one unlocked the vault.
-    sealed_keys: Vec<SealedKey>,
+    sealed_keys: SealedKeys,
     /// Entries of a version 1 vault whose keys may only become known later.
     unread: Vec<Unread>,
     /// The files of genuine entries of a version 1 vault whose names aren't valid any more.
@@ -197,12 +204,16 @@ pub struct Vault {
     root: PathBuf,
 }
 
-/// A vault with its key, which only the right passphrase gives.
+/// A vault with its key, which only the right passphrase or recovery key gives.
 pub struct UnlockedVault {
     vault: Vault,
     key: VaultKey,
     /// As `vault.json` had them, or as it will have them after the upgrade.
-    sealed_keys: Vec<SealedKey>,
+    sealed_keys: SealedKeys,
+    /// The one of these that gave `key`.
+    opened: SealedKey,
+    /// Whether that is the one of the recovery key.
+    is_recovered: bool,
     /// What `key` came from if the vault had version 1.
     v1_key: Option<SealedKey>,
 }
@@ -242,20 +253,38 @@ impl Vault {
         })
     }
 
+    /// Whether there may be a recovery key. Only the vault key could tell for certain.
+    pub fn may_have_recovery_key(&self) -> Result<bool> {
+        Ok(match self.load_existing()? {
+            LockedVault::Current(file) => file.keys.may_have_recovery_key(),
+            LockedVault::V1(_) => false,
+        })
+    }
+
     pub fn unlock(&self, passphrase: &SecretString) -> Result<UnlockedVault> {
-        let (key, sealed_keys, v1_key) = match self.load_existing()? {
-            LockedVault::Current(VaultFile { keys, .. }) => {
-                (SealedKey::open_any(&keys, passphrase)?, keys, None)
+        self.unlock_with(Secret::Passphrase(passphrase))
+    }
+
+    pub fn unlock_with(&self, secret: Secret<'_>) -> Result<UnlockedVault> {
+        let (key, sealed_keys, opened, v1_key) = match (self.load_existing()?, secret) {
+            (LockedVault::Current(VaultFile { keys, .. }), _) => {
+                let (key, opened) = keys.open(secret)?;
+                let opened = opened.clone();
+                (key, keys, opened, None)
             }
-            LockedVault::V1(VaultFileV1 { key: sealed, .. }) => {
+            (LockedVault::V1(VaultFileV1 { key: sealed, .. }), Secret::Passphrase(passphrase)) => {
                 let (key, upgraded) = sealed.upgrade_v1(passphrase)?;
-                (key, vec![upgraded], Some(sealed))
+                let sealed_keys = SealedKeys::new(&key, upgraded.clone(), None)?;
+                (key, sealed_keys, upgraded, Some(sealed))
             }
+            (LockedVault::V1(_), Secret::RecoveryKey(_)) => bail!(NO_RECOVERY_KEY),
         };
         let unlocked = UnlockedVault {
             vault: self.clone(),
             key,
             sealed_keys,
+            opened,
+            is_recovered: matches!(secret, Secret::RecoveryKey(_)),
             v1_key,
         };
         if unlocked.v1_key.is_some() {
@@ -280,13 +309,7 @@ impl Vault {
             bail!("A new vault needs a passphrase, and this one is empty");
         }
 
-        let key = VaultKey::generate();
-        let new = UnlockedVault {
-            vault: self.clone(),
-            sealed_keys: vec![SealedKey::seal(&key, passphrase)?],
-            key,
-            v1_key: None,
-        };
+        let new = UnlockedVault::with_new_key(self, passphrase, None)?;
         create_private_dir(&self.root)?;
         let lock = self.lock_exclusive()?;
         if self.exists()? {
@@ -354,10 +377,34 @@ impl Vault {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             removed => removed.context("Failed to remove the old vault.json.tmp")?,
         }
-        write_new_file(&tmp, &serde_json::to_vec_pretty(file)?)
-            .and_then(|()| fs::rename(&tmp, self.root.join(VAULT_FILE)))
+        let written = write_new_file(&tmp, &serde_json::to_vec_pretty(file)?)
+            .and_then(|()| fs::rename(&tmp, self.root.join(VAULT_FILE)));
+        if written.is_err() {
+            // It may have a sealed key that the user will never hear of.
+            let _ = fs::remove_file(&tmp);
+        }
+        written
             .and_then(|()| sync_dir(&self.root))
             .context("Failed to write vault.json")
+    }
+
+    /// Turns a failure to save into a message if `vault.json` has these keys in spite of it: the user
+    /// has to know which passphrase works now.
+    fn settle(&self, saved: Result<()>, sealed_keys: &SealedKeys) -> Result<()> {
+        let Err(e) = saved else {
+            return Ok(());
+        };
+        match self.load_existing() {
+            Ok(LockedVault::Current(file)) if file.keys == *sealed_keys => {
+                // Not a log message, which `RUST_LOG` could hide.
+                tell(&format!(
+                    "Warning: the change is done, but a power loss could undo it now, so keep the \
+                     old passphrase and recovery key for a while: {e:#}"
+                ));
+                Ok(())
+            }
+            _ => Err(e),
+        }
     }
 
     /// Removes all files of entries, except those with these ids. Needs the exclusive lock.
@@ -365,6 +412,8 @@ impl Vault {
         let Some(dir) = self.entries_dir()? else {
             return Ok(());
         };
+        // After a power loss, an older `vault.json` that needs these files must not be back.
+        sync_dir(&self.root)?;
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -429,6 +478,13 @@ impl Index {
 
     fn get(&self, project: &str, env: &str) -> Option<&EntryRef> {
         self.projects.get(project)?.get(env)
+    }
+
+    fn named_entries(&mut self) -> impl Iterator<Item = (&str, &str, &mut EntryRef)> {
+        self.projects.iter_mut().flat_map(|(project, envs)| {
+            let envs = envs.iter_mut();
+            envs.map(move |(env, entry)| (project.as_str(), env.as_str(), entry))
+        })
     }
 
     fn check(&self, project: &str, env: &str, expect: Expect<'_>) -> Result<()> {
@@ -563,6 +619,161 @@ impl UnlockedVault {
         })
     }
 
+    /// As [`Vault::may_have_recovery_key`]. Goes by what the vault had when it was unlocked, and so
+    /// does every change of who can open it.
+    pub fn may_have_recovery_key(&self) -> bool {
+        self.sealed_keys.may_have_recovery_key()
+    }
+
+    /// Whether there is one for certain. If there only may be one, something else than envbro has
+    /// changed `vault.json`, and [`Self::change_passphrase`] doesn't keep it.
+    pub fn has_recovery_key(&self) -> bool {
+        self.recovery_key().is_some()
+    }
+
+    fn recovery_key(&self) -> Option<&SealedKey> {
+        if self.is_recovered {
+            // The user has just typed it.
+            return Some(&self.opened);
+        }
+        self.sealed_keys.recovery_key(&self.key)
+    }
+
+    /// Fails if [`Self::change_passphrase`] and [`Self::change_recovery_key`] would, as far as that
+    /// can be known before the user answers questions.
+    pub fn check_changeable(&self) -> Result<()> {
+        let _lock = self.vault.lock_shared()?;
+        self.load_to_change_keys().map(|_| ())
+    }
+
+    /// As [`Self::check_changeable`], but for [`Self::change_vault_key`], which has to read all entries.
+    pub fn check_readable(&self) -> Result<()> {
+        let _lock = self.vault.lock_shared()?;
+        let mut index = self.load_to_change_keys()?;
+        for (project, env, entry) in index.named_entries() {
+            self.read_entry_to_encrypt(project, env, entry)?;
+        }
+        Ok(())
+    }
+
+    /// From then on only the new passphrase opens the vault, and the recovery key if there is one.
+    /// Processes that have unlocked the vault before can still use it.
+    pub fn change_passphrase(&self, new: &SecretString) -> Result<()> {
+        let passphrase = SealedKey::seal(&self.key, Secret::Passphrase(new))?;
+        let recovery_key = self.recovery_key().cloned();
+        self.change_keys(SealedKeys::new(&self.key, passphrase, recovery_key)?)
+    }
+
+    /// From then on only this recovery key opens the vault, and the passphrase that it was unlocked
+    /// with, which has to be given again.
+    pub fn change_recovery_key(&self, passphrase: &SecretString, new: &RecoveryKey) -> Result<()> {
+        // Another form of the same, so that an older recovery key can't be put back next to it.
+        let passphrase = Secret::Passphrase(passphrase);
+        let passphrase = self.opened.seal_again(&self.key, passphrase)?;
+        let recovery_key = SealedKey::seal(&self.key, Secret::RecoveryKey(new))?;
+        self.change_keys(SealedKeys::new(&self.key, passphrase, Some(recovery_key))?)
+    }
+
+    fn change_keys(&self, sealed_keys: SealedKeys) -> Result<()> {
+        let _lock = self.vault.lock_exclusive()?;
+        let index = self.load_to_change_keys()?;
+        let saved = self.save(&index, sealed_keys.clone());
+        let is_certain = saved.is_ok();
+        self.vault.settle(saved, &sealed_keys)?;
+        if is_certain {
+            self.clean_up();
+        }
+        Ok(())
+    }
+
+    /// Encrypts everything again with a new vault key, which only this passphrase and this recovery
+    /// key open. Processes that have unlocked the vault before can't use it any more.
+    pub fn change_vault_key(
+        &self,
+        passphrase: &SecretString,
+        recovery_key: Option<&RecoveryKey>,
+    ) -> Result<()> {
+        let new = UnlockedVault::with_new_key(&self.vault, passphrase, recovery_key)?;
+        let _lock = self.vault.lock_exclusive()?;
+        let index = self.load_to_change_keys()?;
+        // An interrupted attempt may have left as much as the vault has.
+        self.clean_up();
+        let changed = self.encrypt_again(index, &new);
+        let is_certain = changed.is_ok();
+        let changed = self.vault.settle(changed, &new.sealed_keys);
+        match changed {
+            Ok(()) if is_certain => new.clean_up(),
+            // If a power loss brings the old `vault.json` back, it needs the old files.
+            Ok(()) => {}
+            Err(_) => self.clean_up(),
+        }
+        changed
+    }
+
+    /// Needs the exclusive lock.
+    fn encrypt_again(&self, mut index: Index, new: &UnlockedVault) -> Result<()> {
+        for (project, env, entry) in index.named_entries() {
+            let content = self.read_entry_to_encrypt(project, env, entry)?;
+            entry.id = new.write_file(project, env, &entry.filename, &content)?;
+        }
+        new.save(&index, new.sealed_keys.clone())
+    }
+
+    fn read_entry_to_encrypt(
+        &self,
+        project: &str,
+        env: &str,
+        entry: &EntryRef,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let file = self.read_entry(project, env, entry).with_context(|| {
+            let (project, env) = (escape(project), escape(env));
+            format!(
+                "Nothing was changed, because {project}/{env} can't be read. Restore its file from \
+                 a copy of the vault, or give it up with `envbro rm --force {project} {env}`"
+            )
+        })?;
+        Ok(Zeroizing::new(file.content))
+    }
+
+    /// The index, if nobody has changed who can open the vault since this process has unlocked it.
+    /// Needs a lock.
+    fn load_to_change_keys(&self) -> Result<Index> {
+        let OpenedIndex {
+            index,
+            sealed_keys,
+            unread,
+            misnamed,
+        } = self.load_index()?;
+        check_nothing_is_lost(None, unread, &misnamed)?;
+        if sealed_keys != self.sealed_keys {
+            bail!(
+                "Another process changed the passphrase or the recovery key in the meantime, so \
+                 nothing was done. Try again"
+            );
+        }
+        Ok(index)
+    }
+
+    fn with_new_key(
+        vault: &Vault,
+        passphrase: &SecretString,
+        recovery_key: Option<&RecoveryKey>,
+    ) -> Result<Self> {
+        let key = VaultKey::generate();
+        let opened = SealedKey::seal(&key, Secret::Passphrase(passphrase))?;
+        let recovery_key = recovery_key
+            .map(|code| SealedKey::seal(&key, Secret::RecoveryKey(code)))
+            .transpose()?;
+        Ok(Self {
+            vault: vault.clone(),
+            sealed_keys: SealedKeys::new(&key, opened.clone(), recovery_key)?,
+            key,
+            opened,
+            is_recovered: false,
+            v1_key: None,
+        })
+    }
+
     /// Runs `change` on the index with other processes locked out, then removes leftovers.
     fn update(&self, change: impl FnOnce(&mut Index) -> Result<()>) -> Result<()> {
         self.update_giving_up(None, change)
@@ -585,10 +796,15 @@ impl UnlockedVault {
         check_nothing_is_lost(entry, unread, &misnamed)?;
         let result = change(&mut index).and_then(|()| self.save(&index, sealed_keys));
         // Also after a failure, which may be about a full disk.
+        self.clean_up();
+        result
+    }
+
+    /// Needs the exclusive lock.
+    fn clean_up(&self) {
         if let Err(e) = self.remove_leftovers() {
             warn!("Failed to clean up the vault: {e:#}");
         }
-        result
     }
 
     /// Needs the exclusive lock.
@@ -706,7 +922,7 @@ impl UnlockedVault {
     }
 
     /// Needs the exclusive lock.
-    fn save(&self, index: &Index, sealed_keys: Vec<SealedKey>) -> Result<()> {
+    fn save(&self, index: &Index, sealed_keys: SealedKeys) -> Result<()> {
         self.vault.save(&VaultFile {
             version: FORMAT_VERSION,
             keys: sealed_keys,
@@ -762,17 +978,7 @@ impl UnlockedVault {
             keys.insert(key, info);
         }
 
-        let id = hex::encode(random_bytes::<16>());
-        let encrypted = self
-            .key
-            .encrypt(&file.content, &entry_context(project, env, &file.filename)?)?;
-        let dir = self.vault.root.join(ENTRIES_DIR);
-        if self.vault.entries_dir()?.is_none() {
-            create_private_dir(&dir)?;
-        }
-        write_new_file(&dir.join(&id), &encrypted)
-            .and_then(|()| sync_dir(&dir))
-            .context("Failed to write the entry")?;
+        let id = self.write_file(project, env, &file.filename, &file.content)?;
         let envs = index.projects.entry(project.to_owned()).or_default();
         envs.insert(
             env.to_owned(),
@@ -783,6 +989,27 @@ impl UnlockedVault {
             },
         );
         Ok(())
+    }
+
+    /// Returns the id of the new file. Needs the exclusive lock.
+    fn write_file(
+        &self,
+        project: &str,
+        env: &str,
+        filename: &str,
+        content: &[u8],
+    ) -> Result<String> {
+        let id = hex::encode(random_bytes::<16>());
+        let context = entry_context(project, env, filename)?;
+        let encrypted = self.key.encrypt(content, &context)?;
+        let dir = self.vault.root.join(ENTRIES_DIR);
+        if self.vault.entries_dir()?.is_none() {
+            create_private_dir(&dir)?;
+        }
+        write_new_file(&dir.join(&id), &encrypted)
+            .and_then(|()| sync_dir(&dir))
+            .context("Failed to write the entry")?;
+        Ok(id)
     }
 }
 

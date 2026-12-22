@@ -6,6 +6,8 @@ pub mod info;
 pub mod keeper;
 pub mod mask;
 pub mod name;
+pub mod passphrase;
+pub mod recovery;
 #[cfg(unix)]
 pub mod run;
 pub mod security;

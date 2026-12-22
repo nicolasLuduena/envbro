@@ -27,7 +27,7 @@ mod wire;
 
 #[cfg(target_os = "linux")]
 pub use self::{
-    background::run as run_background,
+    background::{run as run_background, stop_running},
     client::{connect, is_running, lock, unlock, Client},
     memory::WipingAllocator,
     setup::{is_done as is_set_up, run as setup},

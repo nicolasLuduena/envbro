@@ -656,7 +656,7 @@ fn can_ask() -> bool {
     at_terminal() && std::io::stderr().is_terminal()
 }
 
-fn confirm(question: &str) -> Result<bool> {
+pub(crate) fn confirm(question: &str) -> Result<bool> {
     Ok(Confirm::with_theme(&ColorfulTheme::default())
         .with_prompt(question)
         // What comes next may be another question.

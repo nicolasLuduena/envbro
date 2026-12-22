@@ -10,6 +10,7 @@ Tired of juggling multiple environment files? EnvBro is here to help! This CLI (
 * **Run**: Run a command with a secret in its environment, without printing it, using `envbro run`.
 * **Add** and **Describe**: Add single keys and say what they are for, with `envbro add` and `envbro describe`.
 * **Unlock**: Type the passphrase once and approve each use with your fingerprint, with `envbro unlock` (Linux).
+* **Passphrase** and **Recover**: Change the passphrase, and get back in with a recovery key if you forget it, with `envbro passphrase`, `envbro recovery-key` and `envbro recover`.
 * **Help**: Teach your agents all of this with `envbro help`.
 * **Register**: Add a new environment to a project from a local file using `envbro register`.
 * **Set**: Set the environment for a project by running `envbro set`.
@@ -236,13 +237,50 @@ Project and environment names have 1 to 64 characters: ASCII letters, digits, `.
 
 One passphrase opens the whole vault: the one you give when you register the first environment or add the first key. envbro rejects any other, so a typo can't add an environment that your usual passphrase won't open.
 
-The vault has a random key that encrypts every environment, and the passphrase protects that key. If you forget the passphrase, the vault can't be opened.
+The vault has a random key that encrypts every environment, and the passphrase protects that key. If you forget the passphrase, only a [recovery key](#recovery-key) opens the vault.
+
+```bash
+envbro passphrase              # change it
+envbro passphrase --new-key    # if the passphrase or the recovery key has leaked
+```
+
+**`envbro passphrase`** asks for the current passphrase and then for the new one twice. After that the old one doesn't open the vault any more. The recovery key stays the same.
+
+That is not enough if somebody else may know the old passphrase. The vault's key is still the same, so whoever has opened the vault or a copy of it before could go on reading it.
+
+**`envbro passphrase --new-key`** also replaces the vault's key and encrypts everything again with the new one. The old recovery key stops working, and you get a new one. Commands that had the vault open fail and have to be started again. While it runs, the vault needs twice its space on the disk. If an environment can't be read, nothing is changed and the error names it.
+
+It can't do anything about what is already out there:
+
+* Copies of the vault from before, such as backups, still open with the old passphrase and the old recovery key.
+* If somebody may have opened the vault or a copy, the secrets in it have leaked. Replace them where they were issued.
+
+If one of these commands is interrupted, the vault opens either as before or completely as after the change. If you can't tell which, try the new passphrase first and then the old one. A copy of all environments that an interrupted `--new-key` leaves behind is removed by the next change of the vault.
+
+If the vault was unlocked with `envbro unlock`, a new passphrase locks it.
+
+### Recovery Key
+
+The recovery key is a second way to open the vault, for when you forget the passphrase:
+
+```bash
+envbro recovery-key    # create one, or replace it
+envbro recover         # set a new passphrase with it
+```
+
+It is a code such as `23456-789CD-FHJKM-NPRTV-WXY23-45678-9YH3N`. envbro offers to create one when you create a vault at a terminal, and `envbro recovery-key` does it later. It is shown only once. Write it down or put it into a password manager, and not only on this machine. envbro saves it after you have typed its last group. Until then an old one goes on working. Clear the terminal afterwards if others can look at what it has printed.
+
+You can type it in lower case, and with or without the dashes. Four of its characters are a checksum, so envbro can tell you if you have mistyped it. It isn't a passphrase: only `envbro recover` takes it.
+
+Whoever has the recovery key and the vault can read all secrets, as with the passphrase. If it has leaked, use `envbro passphrase --new-key`. Replacing it with `envbro recovery-key` isn't enough then, for the same reason as above.
+
+These commands are for you and not for your agents. They only work at a terminal, where you type the passphrase or the recovery key. They don't use `ENVBRO_PASSPHRASE`, and your fingerprint isn't enough either. **An agent that knows the passphrase can still get around that** by starting them in a terminal of its own, so this doesn't stop one that means harm. An agent that only uses your [approval](#approve-with-your-fingerprint) knows neither.
 
 ### The Vault
 
 The vault is a folder of encrypted files, `~/.envbro` by default, and envbro never sends it anywhere. Several `envbro` processes can use it at once.
 
-Everything about your env files is encrypted: contents, names, filenames and what each key is for. So every command, `list` included, needs the passphrase or [your approval](#approve-with-your-fingerprint). Without it, the folder only shows how many environments there are and how big their files are. envbro refuses contents that were changed or swapped, but it can't tell if someone who can write to the folder puts back an older version of it.
+Everything about your env files is encrypted: contents, names, filenames and what each key is for. So every command, `list` included, needs the passphrase or [your approval](#approve-with-your-fingerprint). Without it, the folder only shows how many environments there are and how big their files are. envbro refuses contents that were changed or swapped, but it can't tell if someone who can write to the folder puts back an older version of it, which also opens with the passphrase and the recovery key from then.
 
 To move a vault to another machine, copy the whole folder.
 
@@ -258,7 +296,7 @@ Older versions of envbro kept the vault in an [Iroh](https://iroh.computer) data
 
 ### Environment Variables
 
-* `ENVBRO_PASSPHRASE`: use this passphrase instead of prompting for one, and instead of asking for your approval.
+* `ENVBRO_PASSPHRASE`: use this passphrase instead of prompting for one, and instead of asking for your approval. The commands that change the passphrase or the recovery key don't use it. After you change the passphrase, it needs the new one.
 * `ENVBRO_ROOT`: keep the vault in this directory instead of `~/.envbro`.
 
 **Troubleshooting**

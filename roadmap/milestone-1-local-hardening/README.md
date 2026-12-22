@@ -7,11 +7,9 @@ We will move away from storing plain text files in `~/.envbro` and instead use f
 
 ## Deliverables
 - [ ] **Secure Storage**: All data at rest is encrypted.
-- [ ] **One Vault Key**: A random key encrypts every entry, and the passphrase protects that key.
+- [ ] **One Vault Key**: A random key encrypts every entry, and the passphrase protects that key. A recovery key can do so too.
 
 ## Issues
 | Issue | Description |
 |Args|Args|
 | [ISSUE-1](./issues/1-implement-encryption.md) | Implement AES-256-GCM Encryption for Local Storage |
-| [ISSUE-4](./issues/4-key-backup.md) | Implement Key Export & Paper Backup (Deferred) |
-| [ISSUE-5](./issues/5-key-rotation.md) | Key Rotation & Disaster Recovery (Deferred) |
