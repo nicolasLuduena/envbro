@@ -99,10 +99,10 @@ main() {
     asset="envbro-$target"
 
     releases=${ENVBRO_RELEASES_URL:-https://github.com/nicolasLuduena/envbro/releases}
-    case "$releases" in
-        *://*) ;;
+    # Only what comes before the first :// can be a scheme, a later one is part of the path.
+    case "${releases%%://*}" in
         # curl would use plain HTTP.
-        *) releases=https://$releases ;;
+        "$releases" | *[!A-Za-z0-9+.-]*) releases=https://$releases ;;
     esac
     if [ -n "${ENVBRO_VERSION:-}" ]; then
         base="${releases%/}/download/v${ENVBRO_VERSION#v}"

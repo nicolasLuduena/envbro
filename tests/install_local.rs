@@ -197,6 +197,8 @@ fn https_downloads_do_not_follow_redirects_to_http() {
         "https://example.test",
         "HTTPS://example.test",
         "example.test",
+        // Proxies for GitHub downloads take the whole URL as a path.
+        "example.test/https://github.com/nicolasLuduena/envbro/releases",
     ] {
         sandbox.install(url, &[sandbox.dir("stubs")]).failure();
         let args = fs::read_to_string(&log).unwrap();
@@ -251,6 +253,37 @@ fn an_oversized_checksum_file_is_refused() {
     sums += &"# padding\n".repeat(200_000);
     fs::write(sandbox.sums(), sums).unwrap();
     sandbox.install(&sandbox.url(), &[]).failure();
+    assert!(!sandbox.dir("bin").join("envbro").exists());
+}
+
+/// Before 8.4, curl ignores `--max-filesize` when the server doesn't announce a size.
+#[test]
+fn an_oversized_checksum_file_that_curl_let_through_is_refused() {
+    let sandbox = Sandbox::releasing(WORKING, WORKING_SHA256);
+    let mut sums = fs::read_to_string(sandbox.sums()).unwrap();
+    sums += &"# padding\n".repeat(200_000);
+    fs::write(sandbox.sums(), sums).unwrap();
+    sandbox.executable(
+        "stubs/curl",
+        r#"#!/bin/sh
+skip=
+for arg; do
+    shift
+    if [ -n "$skip" ]; then
+        skip=
+    elif [ "$arg" = --max-filesize ]; then
+        skip=1
+    else
+        set -- "$@" "$arg"
+    fi
+done
+PATH=/usr/bin:/bin exec curl "$@"
+"#,
+    );
+    sandbox
+        .install(&sandbox.url(), &[sandbox.dir("stubs")])
+        .failure()
+        .stderr(predicate::str::contains("too big"));
     assert!(!sandbox.dir("bin").join("envbro").exists());
 }
 
