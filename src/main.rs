@@ -6,6 +6,7 @@ use envbro::info::InfoChange;
 use envbro::name::{Key, Name, SecretName};
 use envbro::vault::{UnlockedVault, Vault};
 use secrecy::SecretString;
+use std::env::VarError;
 use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -321,8 +322,11 @@ fn create(vault: &Vault) -> Result<UnlockedVault> {
 
 /// A passphrase for a new vault is typed twice: from then on it is the only one that works.
 fn read_passphrase(for_new_vault: bool) -> Result<SecretString> {
-    if let Ok(passphrase) = std::env::var("ENVBRO_PASSPHRASE") {
-        return Ok(passphrase.into());
+    match std::env::var("ENVBRO_PASSPHRASE") {
+        Ok(passphrase) => return Ok(passphrase.into()),
+        // `VarError` would show the passphrase.
+        Err(VarError::NotUnicode(_)) => bail!("ENVBRO_PASSPHRASE is not valid UTF-8"),
+        Err(VarError::NotPresent) => {}
     }
     // Where the question would go.
     if !std::io::stderr().is_terminal() {
