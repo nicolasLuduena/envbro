@@ -60,16 +60,18 @@ fn stops() -> Vec<(Stop, u32)> {
         .collect()
 }
 
-/// Long names make any index of the vault bigger than one block, while entries stay smaller.
+/// Names of the greatest length allowed. Together they make any index of the vault bigger than one
+/// block, while entries stay smaller.
 fn neighbours(sb: &Sandbox) -> Vec<(String, String)> {
-    let all: Vec<_> = (0..5)
+    let all: Vec<_> = (0..10)
         .map(|i| {
             (
-                format!("neighbour{i}-{}", "x".repeat(110)),
+                format!("{:x<64}", format!("neighbour{i}-")),
                 format!("N={i}"),
             )
         })
         .collect();
+    assert!(all.iter().map(|(env, _)| env.len()).sum::<usize>() > 512);
     for (env, content) in &all {
         sb.register("web", env, content);
     }
@@ -103,7 +105,8 @@ fn interrupted_register_adds_the_entry_or_nothing() {
                     "{stop:?} at {blocks}: success but no entry"
                 );
             }
-            sb.assert_content("web", &neighbours[n % 5].0, &neighbours[n % 5].1);
+            let (env, content) = &neighbours[n % neighbours.len()];
+            sb.assert_content("web", env, content);
         }
     }
 

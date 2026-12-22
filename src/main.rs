@@ -1,6 +1,7 @@
 use anyhow::{bail, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use envbro::commands;
+use envbro::name::Name;
 use envbro::vault::{UnlockedVault, Vault};
 use secrecy::SecretString;
 use std::path::PathBuf;
@@ -19,9 +20,9 @@ enum Commands {
     /// Sets the environment for a project
     Set {
         /// Project name
-        project: String,
+        project: Name,
         /// Environment to set
-        env: String,
+        env: Name,
         /// Skip confirmation prompts
         #[arg(short, long)]
         force: bool,
@@ -29,9 +30,9 @@ enum Commands {
     /// Adds a new environment to a project
     Register {
         /// Project name
-        project: String,
+        project: Name,
         /// Environment name
-        env: String,
+        env: Name,
         /// Path to a local environment file
         #[arg(long)]
         path: PathBuf,
@@ -42,9 +43,9 @@ enum Commands {
     /// Removes an environment from a project
     Rm {
         /// Project name
-        project: String,
+        project: Name,
         /// Environment name
-        env: String,
+        env: Name,
         /// Skip confirmation prompts
         #[arg(short, long)]
         force: bool,
@@ -52,15 +53,16 @@ enum Commands {
     /// Lists environments
     List {
         /// Filter by project
-        #[arg(short, long)]
-        project: Option<String>,
+        // So that a name like `-web` gets an error about names, not about options.
+        #[arg(short, long, allow_hyphen_values = true)]
+        project: Option<Name>,
     },
     /// Shows environment file contents
     Show {
         /// Project name
-        project: String,
+        project: Name,
         /// Environment name
-        env: String,
+        env: Name,
     },
 }
 
@@ -73,7 +75,7 @@ fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let cli = Cli::parse();
+    let cli = parse_args();
 
     let vault = Vault::from_env()?;
     if let Some(notice) = vault.old_vault_notice() {
@@ -104,9 +106,6 @@ fn main() -> Result<()> {
             path,
             force,
         } => {
-            if env.contains('/') {
-                bail!("Environment name cannot contain /");
-            }
             // Before a new vault is created, and before asking for the passphrase.
             let env_file = commands::read_env_file(&path)?;
             let passphrase = read_passphrase(!vault.exists()?)?;
@@ -146,6 +145,23 @@ fn main() -> Result<()> {
             &unlock(&vault)?,
         ),
     }
+}
+
+/// Exits if the arguments are wrong, which includes names that aren't valid.
+fn parse_args() -> Cli {
+    Cli::try_parse().unwrap_or_else(|e| {
+        // clap's errors quote the arguments as they are. At a terminal, escape codes in them would
+        // work, so the error to show is the one about the escaped arguments. It also gives away
+        // characters that are invisible or look like others. Only a short option such as `-é` is
+        // shown as `-\`, because clap reads those one character at a time.
+        let escaped =
+            std::env::args_os().map(|arg| arg.to_string_lossy().escape_default().to_string());
+        Cli::try_parse_from(escaped)
+            .err()
+            // Escaping can't turn wrong arguments into good ones, but if it did, `e` isn't safe.
+            .unwrap_or_else(|| Cli::command().error(e.kind(), "invalid arguments"))
+            .exit()
+    })
 }
 
 fn unlock(vault: &Vault) -> Result<UnlockedVault> {
